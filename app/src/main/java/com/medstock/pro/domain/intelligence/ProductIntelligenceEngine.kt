@@ -1183,8 +1183,14 @@ object ProductIntelligenceEngine {
             }
             ProductField.BATCH -> {
                 val sub = ProductLabelOcrParser.parseTokens(tokens, rawText)
-                val code = sub.batchNumber ?: Regex("""[A-Z0-9][A-Z0-9\-/]{2,16}""").find(text.uppercase(Locale.US))?.value
-                if (!code.isNullOrBlank()) current.copy(batchNumber = code.uppercase(Locale.US), batchConfidence = FieldConfidence.HIGH) else current
+                val code = sub.batchNumber ?: Regex("""[A-Z]{1,3}\s+[A-Z0-9]{4,14}|[A-Z0-9][A-Z0-9\-/]{2,16}""")
+                    .find(text.uppercase(Locale.US))?.value?.replace(" ", "")
+                if (!code.isNullOrBlank()) {
+                    current.copy(
+                        batchNumber = code.uppercase(Locale.US),
+                        batchConfidence = if (sub.batchNumber != null) sub.batchConfidence else FieldConfidence.MEDIUM
+                    )
+                } else current
             }
             ProductField.MFG -> {
                 val sub = ProductLabelOcrParser.parseTokens(tokens, rawText)
@@ -1200,8 +1206,15 @@ object ProductIntelligenceEngine {
             }
             ProductField.MRP -> {
                 val sub = ProductLabelOcrParser.parseTokens(tokens, rawText)
-                val price = sub.mrp ?: Regex("""(\d{1,5}(?:[.,]\d{1,2})?)""").find(text)?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
-                if (price != null && price > 0) current.copy(mrp = FormatUtils.round2(price), mrpConfidence = FieldConfidence.HIGH) else current
+                val dm = ProductLabelOcrParser.parseDotMatrixPrice(text)
+                val price = sub.mrp ?: dm?.first
+                    ?: Regex("""(\d{1,5}(?:[.,]\d{1,2})?)""").find(text)?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+                val conf = when {
+                    sub.mrp != null -> sub.mrpConfidence
+                    dm != null && !dm.second -> FieldConfidence.HIGH
+                    else -> FieldConfidence.MEDIUM
+                }
+                if (price != null && price > 0) current.copy(mrp = FormatUtils.round2(price), mrpConfidence = conf) else current
             }
             ProductField.BARCODE -> current
         }.withRebuiltDisplayName()

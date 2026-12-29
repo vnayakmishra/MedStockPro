@@ -95,7 +95,17 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
     val showBottomBar = currentRoute in BottomTab.entries.map { it.route }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = TealDark,
+                    contentColor = androidx.compose.ui.graphics.Color.White,
+                    actionColor = com.medstock.pro.ui.theme.MintAccent,
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(androidx.compose.ui.unit.Dp(12f))
+                )
+            }
+        },
         bottomBar = {
             if (showBottomBar) {
                 NavigationBar(containerColor = CardBg) {

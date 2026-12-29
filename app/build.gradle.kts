@@ -13,8 +13,8 @@ android {
         applicationId = "com.medstock.pro"
         minSdk = 24
         targetSdk = 35
-        versionCode = 16
-        versionName = "10.0.0"
+        versionCode = 17
+        versionName = "10.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -205,10 +205,17 @@ object ProductLabelOcrParser {
     private val currencyRegex = Regex("""(?i)(?:₹|rs\.?|inr)\s*[:.]?\s*(\d{1,5}(?:[.,]\d{1,2})?)""")
     private val decimalPriceTokenRegex = Regex("""^\s*(?:₹|rs\.?|inr)?\s*(\d{1,5}\.\d{2})\s*(?:/-)?\s*$""", RegexOption.IGNORE_CASE)
     private val rupeeSlashPriceRegex = Regex("""^\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*/-\s*$""", RegexOption.IGNORE_CASE)
-    private val batchInlineRegex = Regex(
-        """(?i)(?:b\s*\.?\s*no\.?|batch\s*(?:no\.?|num|#)?|lot\s*(?:no\.?|num|#)?|b\s*/\s*no\.?|b\s*\.?\s*#)\s*[:.\-]?\s*([A-Z0-9][A-Z0-9/\-]{2,18})"""
+    // Dot-matrix Indian MRP formats: "60/Test", "60 / Test", "6O/Strip", "120/Pack", "45/Tab", "35/Unit", "99/-"
+    private val mrpUnitSlashRegex = Regex(
+        """(?i)^\s*(?:₹|rs\.?|inr)?\s*([\dOoIlBSG]{1,5}(?:[.,][\dOoIl]{1,2})?)\s*/\s*(?:-|test|strip|pack|pkt|tab|tabs|tablet|cap|caps|capsule|card|kit|pc|pcs|piece|unit|units|bottle|btl|tube|vial|box|sachet|pouch|no|nos|ea|set|t)?\s*$"""
     )
-    private val batchTokenRegex = Regex("""^[A-Z0-9][A-Z0-9\-/]{2,16}$""")
+    private val mrpUnitSlashInlineRegex = Regex(
+        """(?i)\b([\dOoIlBSG]{1,5}(?:[.,][\dOoIl]{1,2})?)\s*/\s*(?:test|strip|pack|pkt|tab|tabs|tablet|cap|caps|capsule|card|kit|pc|pcs|piece|unit|units|bottle|btl|tube|vial|box|sachet|pouch|no|nos|ea|set)\b"""
+    )
+    private val batchInlineRegex = Regex(
+        """(?i)(?:b\s*\.?\s*no\.?|batch\s*(?:no\.?|num|#)?|lot\s*(?:no\.?|num|#)?|b\s*/\s*no\.?|b\s*\.?\s*#)\s*[:.\-]?\s*([A-Z]{1,3}\s+[A-Z0-9]{4,14}|[A-Z0-9][A-Z0-9/\-]{2,18})"""
+    )
+    private val batchTokenRegex = Regex("""^[A-Z0-9][A-Z0-9\-/]{2,18}$""")
     private val dateRegex = Regex(
         """(?i)\b((?:0?[1-9]|1[0-2])\s*[/\-.\s]\s*(?:20\d{2}|\d{2})|(?:0?[1-9]|[12]\d|3[01])\s*[/\-.]\s*(?:0?[1-9]|1[0-2])\s*[/\-.]\s*(?:20\d{2}|\d{2})|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s\-/.,]*(?:20\d{2}|\d{2}))\b"""
     )
@@ -345,7 +352,8 @@ object ProductLabelOcrParser {
     private val noiseBatchWords = setOf(
         "NO", "NUM", "NUMBER", "DATE", "DT", "EXP", "EXPIRY", "MFG", "MFD", "DOM", "PKD",
         "MRP", "RS", "INR", "INCL", "TAXES", "OF", "ALL", "BEFORE", "LIC", "BATCH", "LOT",
-        "FREE", "ONLY", "GEL", "CREAM", "TAB", "CAP", "CODE", "USE"
+        "FREE", "ONLY", "GEL", "CREAM", "TAB", "CAP", "CODE", "USE",
+        "HCG", "CARD", "TEST", "KIT", "STRIP", "PACK", "TAX", "PER", "EACH", "MAX", "PRICE"
     )
 
     /** Text-only entry point (backward compatible with unit tests & non-layout callers). */
@@ -371,7 +379,7 @@ object ProductLabelOcrParser {
         // 2. Extract Batch
         val inlineBatch = extractBatchFromLines(lines)
         val (batchVal, batchConf, batchSrc) = when {
-            spatial.batch != null -> Triple(spatial.batch, FieldConfidence.HIGH, "Spatial label block")
+            spatial.batch != null -> Triple(spatial.batch, spatial.batchConfidence, spatial.batchSource)
             inlineBatch != null -> Triple(inlineBatch.first, inlineBatch.second, inlineBatch.third)
             else -> Triple(null, FieldConfidence.LOW, "")
         }
@@ -383,24 +391,24 @@ object ProductLabelOcrParser {
 
         var mfgVal = spatial.mfg ?: textMfg?.first
         var mfgConf = when {
-            spatial.mfg != null -> FieldConfidence.HIGH
+            spatial.mfg != null -> spatial.dateConfidence
             textMfg != null -> textMfg.second
             else -> FieldConfidence.LOW
         }
         var mfgSrc = when {
-            spatial.mfg != null -> "Spatial MFG/EXP block"
+            spatial.mfg != null -> if (spatial.dateConfidence == FieldConfidence.MEDIUM) "Dot-matrix date repaired — verify" else "Spatial MFG/EXP block"
             textMfg != null -> textMfg.third
             else -> ""
         }
 
         var expVal = spatial.exp ?: textExp?.first
         var expConf = when {
-            spatial.exp != null -> FieldConfidence.HIGH
+            spatial.exp != null -> spatial.dateConfidence
             textExp != null -> textExp.second
             else -> FieldConfidence.LOW
         }
         var expSrc = when {
-            spatial.exp != null -> "Spatial MFG/EXP block"
+            spatial.exp != null -> if (spatial.dateConfidence == FieldConfidence.MEDIUM) "Dot-matrix date repaired — verify" else "Spatial MFG/EXP block"
             textExp != null -> textExp.third
             else -> ""
         }
@@ -445,7 +453,7 @@ object ProductLabelOcrParser {
         // 4. Extract MRP (spatial block beats generic regex; never confuse with pincode or license!)
         val inlineMrp = extractMrpFromLines(lines, joined)
         val (mrpVal, mrpConf, mrpSrc) = when {
-            spatial.mrp != null -> Triple(spatial.mrp, FieldConfidence.HIGH, "Spatial label block")
+            spatial.mrp != null -> Triple(spatial.mrp, spatial.mrpConfidence, spatial.mrpSource)
             inlineMrp != null -> Triple(inlineMrp.first, inlineMrp.second, inlineMrp.third)
             else -> Triple(null, FieldConfidence.LOW, "")
         }
@@ -533,14 +541,60 @@ object ProductLabelOcrParser {
 
     private data class SpatialFields(
         val batch: String? = null,
+        val batchConfidence: FieldConfidence = FieldConfidence.LOW,
+        val batchSource: String = "",
         val mfg: String? = null,
         val exp: String? = null,
-        val mrp: Double? = null
+        val dateConfidence: FieldConfidence = FieldConfidence.HIGH,
+        val mrp: Double? = null,
+        val mrpConfidence: FieldConfidence = FieldConfidence.LOW,
+        val mrpSource: String = ""
     )
+
+    /** Repairs common dot-matrix OCR digit confusions ONLY when used in numeric/date/price slots. */
+    internal fun repairDotMatrixDigits(raw: String): Pair<String, Boolean> {
+        var repaired = false
+        val out = buildString(raw.length) {
+            for (ch in raw) {
+                when (ch) {
+                    'O', 'o', 'Q', 'D' -> { append('0'); repaired = true }
+                    'I', 'l', '|' -> { append('1'); repaired = true }
+                    'S', 's' -> { append('5'); repaired = true }
+                    'G' -> { append('6'); repaired = true }
+                    'B' -> { append('8'); repaired = true }
+                    else -> append(ch)
+                }
+            }
+        }
+        return out to repaired
+    }
+
+    /** Parses dot-matrix per-unit price tokens like "60/Test", "6O/Strip", "120.00", "₹99/-". */
+    internal fun parseDotMatrixPrice(raw: String): Pair<Double, Boolean>? {
+        val compact = raw.replace(",", ".").replace(" ", "").trim()
+        decimalPriceTokenRegex.find(compact)?.groupValues?.get(1)?.toDoubleOrNull()?.let { v ->
+            if (v in 1.0..100000.0 && !pincodeRegex.matches(raw.trim())) return FormatUtils.round2(v) to false
+        }
+        rupeeSlashPriceRegex.find(compact)?.groupValues?.get(1)?.toDoubleOrNull()?.let { v ->
+            if (v in 1.0..100000.0 && !pincodeRegex.matches(raw.trim())) return FormatUtils.round2(v) to false
+        }
+        mrpUnitSlashRegex.find(compact)?.groupValues?.get(1)?.let { numRaw ->
+            val (fixed, repaired) = repairDotMatrixDigits(numRaw)
+            val v = fixed.toDoubleOrNull()
+            if (v != null && v in 1.0..100000.0 && !pincodeRegex.matches(fixed)) {
+                return FormatUtils.round2(v) to repaired
+            }
+        }
+        currencyRegex.find(raw)?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()?.let { v ->
+            if (v in 1.0..100000.0 && !pincodeRegex.matches(raw.trim())) return FormatUtils.round2(v) to false
+        }
+        return null
+    }
 
     /**
      * Handles real Indian pharma cartons where stamped black-ink values (Batch, MFG, EXP, MRP)
-     * are shifted up/down by 0.5–1.5 rows relative to their left-column printed labels.
+     * are shifted up/down by 0.5–1.5 rows relative to their left-column printed labels,
+     * AND handles dot-matrix stamps with spaces inside batch codes ("HP C2505088") or "/Test" MRPs.
      */
     private fun extractSpatialBlockFields(tokens: List<OcrToken>): SpatialFields {
         if (tokens.size < 2) return SpatialFields()
@@ -562,8 +616,8 @@ object ProductLabelOcrParser {
         val hasExpLabel = labelTokens.any { expLabelRegex.containsMatchIn(it.text) }
         val hasMrpLabel = labelTokens.any { mrpLabelRegex.containsMatchIn(it.text) }
 
-        val minLabelY = labelTokens.minOf { it.top } - (medianH * 1.8f)
-        val maxLabelY = labelTokens.maxOf { it.bottom } + (medianH * 1.8f)
+        val minLabelY = labelTokens.minOf { it.top } - (medianH * 1.9f)
+        val maxLabelY = labelTokens.maxOf { it.bottom } + (medianH * 2.2f)
         val leftAnchorX = labelTokens.minOf { it.left }.toFloat()
 
         // Find candidate stamped value tokens located inside the vertical band around the labels
@@ -578,33 +632,36 @@ object ProductLabelOcrParser {
         val rightColumnCandidates = bandValues.filter { t ->
             val clean = t.text.trim()
             val toRightOfAnyLabel = labelTokens.any { lbl -> t.left >= lbl.left + lbl.width * 0.45f }
-            toRightOfAnyLabel && clean.length <= 24
+            toRightOfAnyLabel && clean.length <= 26
         }
 
-        // 1. Dates inside right column (handles shifted MFG/EXP pairs cleanly!)
-        val datePairs = mutableListOf<Pair<OcrToken, Pair<Long, String>>>()
+        // 1. Dates inside right column (handles shifted MFG/EXP pairs & dot-matrix O5-2O25 / 04-2O27!)
+        val datePairs = mutableListOf<Triple<OcrToken, Pair<Long, String>, Boolean>>()
         for (tok in rightColumnCandidates) {
-            val cleaned = cleanOcrDateText(tok.text)
+            val rawTrim = tok.text.trim()
+            val cleaned = cleanOcrDateText(rawTrim)
             val m = dateRegex.find(cleaned) ?: continue
             val parsed = FormatUtils.parseExpiryToMillis(m.groupValues[1]) ?: continue
-            // Reject nonsense years
             val year = parsed.second.takeLast(2).toIntOrNull() ?: continue
             if (year in 18..45) {
-                datePairs.add(tok to parsed)
+                val repaired = cleaned != rawTrim.replace(Regex("""\s*([/\-.])\s*"""), "$1")
+                datePairs.add(Triple(tok, parsed, repaired))
             }
         }
 
         var foundMfg: String? = null
         var foundExp: String? = null
+        var dateRepaired = false
         if (datePairs.size >= 2 && hasMfgLabel && hasExpLabel) {
             val uniqueByLabel = datePairs.distinctBy { it.second.second }.sortedBy { it.second.first }
             if (uniqueByLabel.size >= 2) {
                 foundMfg = uniqueByLabel.first().second.second
                 foundExp = uniqueByLabel.last().second.second
+                dateRepaired = uniqueByLabel.first().third || uniqueByLabel.last().third
             }
         } else if (datePairs.size == 1) {
-            val (tok, parsed) = datePairs.first()
-            // Match to the vertically closest date label
+            val (tok, parsed, repaired) = datePairs.first()
+            dateRepaired = repaired
             val dateLabels = labelTokens.filter { mfgLabelRegex.containsMatchIn(it.text) || expLabelRegex.containsMatchIn(it.text) }
             val nearest = dateLabels.minByOrNull { abs(it.centerY - tok.centerY) }
             if (nearest != null) {
@@ -616,52 +673,137 @@ object ProductLabelOcrParser {
             }
         }
 
-        // 2. Price / MRP inside right column (decimal price like 123.00 or ₹123/-)
+        // 2. Price / MRP inside right column (supports 123.00, ₹123/-, AND dot-matrix 60/Test, 6O/Strip!)
         var foundMrp: Double? = null
+        var mrpConf = FieldConfidence.LOW
+        var mrpSrc = ""
         if (hasMrpLabel) {
             val priceCandidates = rightColumnCandidates.mapNotNull { tok ->
-                val txt = tok.text.replace(",", ".").replace(" ", "")
-                val matchVal = decimalPriceTokenRegex.find(txt)?.groupValues?.get(1)?.toDoubleOrNull()
-                    ?: rupeeSlashPriceRegex.find(txt)?.groupValues?.get(1)?.toDoubleOrNull()
-                    ?: currencyRegex.find(tok.text)?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
-                if (matchVal != null && matchVal in 1.0..100000.0 && !pincodeRegex.matches(tok.text.trim())) {
-                    tok to FormatUtils.round2(matchVal)
-                } else null
+                val p = parseDotMatrixPrice(tok.text) ?: return@mapNotNull null
+                val isUnitSlash = mrpUnitSlashRegex.matches(tok.text.replace(",", ".").replace(" ", "").trim()) &&
+                    !decimalPriceTokenRegex.matches(tok.text.replace(",", ".").replace(" ", "").trim()) &&
+                    !rupeeSlashPriceRegex.matches(tok.text.replace(",", ".").replace(" ", "").trim())
+                Triple(tok, p.first, p.second || isUnitSlash)
             }
             if (priceCandidates.isNotEmpty()) {
                 val mrpLabel = labelTokens.first { mrpLabelRegex.containsMatchIn(it.text) }
-                foundMrp = priceCandidates.minByOrNull { abs(it.first.centerY - mrpLabel.centerY) }?.second
+                val bestPrice = priceCandidates.minByOrNull { abs(it.first.centerY - mrpLabel.centerY) }!!
+                foundMrp = bestPrice.second
+                if (bestPrice.third) {
+                    mrpConf = FieldConfidence.MEDIUM
+                    mrpSrc = "Dot-matrix MRP — please verify digits"
+                } else {
+                    mrpConf = FieldConfidence.HIGH
+                    mrpSrc = "Spatial label block"
+                }
             }
         }
 
-        // 3. Batch code inside right column (above MFG/EXP dates, alphanumeric, not a date/price/license)
+        // 3. Batch code inside right column (stitch dot-matrix space-separated prefixes like "HP" + "C2505088"!)
         var foundBatch: String? = null
+        var batchConf = FieldConfidence.LOW
+        var batchSrc = ""
         if (hasBatchLabel) {
             val batchLabel = labelTokens.first { batchLabelRegex.containsMatchIn(it.text) }
-            val batchCandidates = rightColumnCandidates.filter { tok ->
-                val upper = tok.text.trim().uppercase(Locale.US).replace(" ", "")
-                batchTokenRegex.matches(upper) &&
-                    upper.length in 3..16 &&
-                    upper !in noiseBatchWords &&
-                    upper.any(Char::isDigit) &&
-                    !standaloneDateTokenRegex.matches(tok.text.trim()) &&
-                    !decimalPriceTokenRegex.matches(tok.text.trim().replace(" ", "")) &&
-                    !pincodeRegex.matches(tok.text.trim()) &&
-                    !upper.startsWith("KTK") && !upper.startsWith("25A") &&
-                    !upper.contains("/200") && !upper.contains("/201") && !upper.contains("/202")
+            val stitchedCandidates = buildStitchedBatchCandidates(rightColumnCandidates, medianH)
+            val best = stitchedCandidates
+                .filter { (code, _, _) ->
+                    batchTokenRegex.matches(code) &&
+                        code.length in 3..18 &&
+                        code !in noiseBatchWords &&
+                        code.any(Char::isDigit) &&
+                        !standaloneDateTokenRegex.matches(code) &&
+                        !dateRegex.matches(cleanOcrDateText(code)) &&
+                        !decimalPriceTokenRegex.matches(code) &&
+                        !mrpUnitSlashRegex.matches(code) &&
+                        !pincodeRegex.matches(code) &&
+                        !code.startsWith("KTK") && !code.startsWith("25A") &&
+                        !code.contains("/200") && !code.contains("/201") && !code.contains("/202") &&
+                        !code.endsWith("/TEST") && !code.endsWith("/STRIP") && !code.endsWith("/PACK") &&
+                        !code.endsWith("/TAB") && !code.endsWith("/CAP") && !code.endsWith("/CARD")
+                }
+                .minByOrNull { (_, centerY, _) -> abs(centerY - batchLabel.centerY) }
+            if (best != null) {
+                foundBatch = best.first
+                val wasStitched = best.third
+                // Dot-matrix codes with stitched gaps or ambiguous length get MEDIUM ("Verify") so user double-checks!
+                batchConf = if (wasStitched) FieldConfidence.MEDIUM else FieldConfidence.HIGH
+                batchSrc = if (wasStitched) "Dot-matrix stitched batch — verify" else "Spatial label block"
             }
-            foundBatch = batchCandidates.minByOrNull { abs(it.centerY - batchLabel.centerY) }
-                ?.text?.trim()?.uppercase(Locale.US)?.replace(" ", "")
         }
 
-        return SpatialFields(batch = foundBatch, mfg = foundMfg, exp = foundExp, mrp = foundMrp)
+        return SpatialFields(
+            batch = foundBatch,
+            batchConfidence = batchConf,
+            batchSource = batchSrc,
+            mfg = foundMfg,
+            exp = foundExp,
+            dateConfidence = if (dateRepaired) FieldConfidence.MEDIUM else FieldConfidence.HIGH,
+            mrp = foundMrp,
+            mrpConfidence = mrpConf,
+            mrpSource = mrpSrc
+        )
+    }
+
+    /**
+     * Stitches adjacent dot-matrix tokens on the same horizontal line (e.g. "HP" + "C2505088" -> "HPC2505088"),
+     * returning triples of (normalizedCode, centerY, wasStitched).
+     */
+    private fun buildStitchedBatchCandidates(tokens: List<OcrToken>, medianH: Float): List<Triple<String, Float, Boolean>> {
+        val out = mutableListOf<Triple<String, Float, Boolean>>()
+        val sortedByY = tokens.sortedBy { it.centerY }
+        val rowTolerance = medianH * 0.60f
+
+        // Group right-column tokens into horizontal rows
+        val rows = mutableListOf<MutableList<OcrToken>>()
+        for (tok in sortedByY) {
+            val match = rows.lastOrNull { row ->
+                val avgY = row.map { it.centerY }.average().toFloat()
+                abs(tok.centerY - avgY) <= rowTolerance
+            }
+            if (match != null) match.add(tok) else rows.add(mutableListOf(tok))
+        }
+
+        for (row in rows) {
+            val ordered = row.sortedBy { it.left }
+            val avgY = ordered.map { it.centerY }.average().toFloat()
+            // Add stitched full-row code when adjacent fragments are close & short uppercase prefix + alphanumeric code
+            if (ordered.size in 2..3) {
+                val maxGap = ordered.zipWithNext().maxOf { (a, b) -> (b.left - a.right).toFloat() }
+                val cleanParts = ordered.map { it.text.trim().uppercase(Locale.US).replace(" ", "") }
+                if (maxGap <= medianH * 2.2f && cleanParts.none { it in noiseBatchWords }) {
+                    val merged = cleanParts.joinToString("")
+                    if (merged.length in 5..18 && merged.any(Char::isDigit)) {
+                        out.add(Triple(merged, avgY, true))
+                    }
+                }
+            }
+            for (tok in ordered) {
+                val raw = tok.text.trim().uppercase(Locale.US)
+                val hadInternalSpace = raw.contains(' ')
+                val compact = raw.replace(" ", "")
+                out.add(Triple(compact, tok.centerY, hadInternalSpace))
+            }
+        }
+        return out
     }
 
     private fun cleanOcrDateText(text: String): String {
-        return text
-            .replace(Regex("""(?i)(?<=\d)\s*o\s*(?=[/\-.\d])"""), "0")
+        val tightened = text
             .replace(Regex("""\s*([/\-.])\s*"""), "$1")
             .trim()
+        // Repair dot-matrix date tokens like "O5-2O25", "04-2O27", "l2-2026" without altering words like "OCT-2026"
+        return Regex("""(?i)\b([0-9OoIlBS]{1,2})([/\-.])([0-9OoIlBS]{2,4})\b""").replace(tightened) { m ->
+            val p1 = m.groupValues[1]
+            val sep = m.groupValues[2]
+            val p2 = m.groupValues[3]
+            val looksNumeric = (p1 + p2).any(Char::isDigit)
+            if (looksNumeric) {
+                val f1 = repairDotMatrixDigits(p1).first
+                val f2 = repairDotMatrixDigits(p2).first
+                "$f1$sep$f2"
+            } else m.value
+        }
     }
 
     // ---- Inline / Multi-Line Extractors ----
@@ -672,9 +814,15 @@ object ProductLabelOcrParser {
             if (licenseNoiseRegex.containsMatchIn(line)) continue
             val m = batchInlineRegex.find(line)
             if (m != null) {
-                val candidate = m.groupValues[1].trim(' ', ':', '.', '-', '/').uppercase(Locale.US)
+                val rawCand = m.groupValues[1].trim(' ', ':', '.', '-', '/').uppercase(Locale.US)
+                val hadSpace = rawCand.contains(' ')
+                val candidate = rawCand.replace(" ", "")
                 if (isValidBatchCandidate(candidate)) {
-                    return Triple(candidate, FieldConfidence.HIGH, "Printed after Batch label")
+                    return Triple(
+                        candidate,
+                        if (hadSpace) FieldConfidence.MEDIUM else FieldConfidence.HIGH,
+                        if (hadSpace) "Dot-matrix stitched batch — verify" else "Printed after Batch label"
+                    )
                 }
             }
             val lower = line.lowercase(Locale.US)
@@ -682,10 +830,13 @@ object ProductLabelOcrParser {
                     lower.endsWith("batch no.") || lower.endsWith("batch") || lower.endsWith("lot")) &&
                 i + 1 < lines.size
             ) {
-                val nextTok = lines[i + 1].split(" ", "|").firstOrNull { it.isNotBlank() }
-                    ?.trim(' ', ':', '.', '-')?.uppercase(Locale.US)
-                if (nextTok != null && isValidBatchCandidate(nextTok)) {
-                    return Triple(nextTok, FieldConfidence.MEDIUM, "Line below Batch label — verify")
+                val nextParts = lines[i + 1].split(" ", "|").filter { it.isNotBlank() }
+                val stitched = if (nextParts.size >= 2 && nextParts[0].length in 1..3 && nextParts[0].all(Char::isLetter) && nextParts[1].any(Char::isDigit)) {
+                    (nextParts[0] + nextParts[1]).trim(' ', ':', '.', '-').uppercase(Locale.US)
+                } else null
+                val chosen = stitched ?: nextParts.firstOrNull()?.trim(' ', ':', '.', '-')?.uppercase(Locale.US)
+                if (chosen != null && isValidBatchCandidate(chosen)) {
+                    return Triple(chosen, FieldConfidence.MEDIUM, "Line below Batch label — verify")
                 }
             }
         }
@@ -698,7 +849,9 @@ object ProductLabelOcrParser {
             candidate.any(Char::isDigit) &&
             !pincodeRegex.matches(candidate) &&
             !standaloneDateTokenRegex.matches(candidate) &&
+            !dateRegex.matches(cleanOcrDateText(candidate)) &&
             !decimalPriceTokenRegex.matches(candidate) &&
+            !mrpUnitSlashRegex.matches(candidate) &&
             !licenseNoiseRegex.containsMatchIn(candidate)
     }
 
@@ -810,8 +963,15 @@ object ProductLabelOcrParser {
         }
         for (i in lines.indices) {
             val l = lines[i].lowercase(Locale.US)
-            if (l.contains("mrp") || l.contains("m.r.p") || l.contains("retail price")) {
+            if (l.contains("mrp") || l.contains("m.r.p") || l.contains("retail price") || l.contains("incl")) {
                 val window = listOfNotNull(lines.getOrNull(i - 1), lines.getOrNull(i), lines.getOrNull(i + 1)).joinToString(" ")
+                mrpUnitSlashInlineRegex.find(window)?.let { m ->
+                    val (fixed, _) = repairDotMatrixDigits(m.groupValues[1].replace(",", "."))
+                    val v = fixed.toDoubleOrNull()
+                    if (v != null && v in 1.0..100000.0 && !pincodeRegex.matches(fixed)) {
+                        return Triple(FormatUtils.round2(v), FieldConfidence.MEDIUM, "Dot-matrix MRP — verify digits")
+                    }
+                }
                 currencyRegex.find(window)?.let { m ->
                     val v = m.groupValues[1].replace(",", ".").toDoubleOrNull()
                     if (v != null && v in 1.0..100000.0) {
@@ -830,6 +990,14 @@ object ProductLabelOcrParser {
                         return Triple(FormatUtils.round2(v), FieldConfidence.MEDIUM, "Near MRP label — verify")
                     }
                 }
+            }
+        }
+        // Check explicit "60/Test", "120/Strip", "45/Pack" style Indian MRPs even if label shifted far away
+        mrpUnitSlashInlineRegex.find(joined)?.let { m ->
+            val (fixed, _) = repairDotMatrixDigits(m.groupValues[1].replace(",", "."))
+            val v = fixed.toDoubleOrNull()
+            if (v != null && v in 1.0..100000.0 && !pincodeRegex.matches(fixed)) {
+                return Triple(FormatUtils.round2(v), FieldConfidence.MEDIUM, "Per-unit MRP — verify digits")
             }
         }
         // Only fall back to explicit ₹/Rs./INR currency mark (never guess bare numbers!)

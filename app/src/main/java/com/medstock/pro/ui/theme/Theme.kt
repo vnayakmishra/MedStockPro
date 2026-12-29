@@ -46,39 +46,37 @@ private val MedStockColorScheme = lightColorScheme(
     onSurfaceVariant = InkMuted,
     outline = BorderLight,
     error = DangerRed,
-    errorContainer = DangerRedBg
+    errorContainer = DangerRedBg,
+    inverseSurface = TealDark,
+    inverseOnSurface = Color.White,
+    inversePrimary = MintAccent
 )
 
 private val MedStockTypography = Typography(
     headlineMedium = TextStyle(
         fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
-        lineHeight = 30.sp,
-        color = InkDark
+        lineHeight = 30.sp
     ),
     titleLarge = TextStyle(
         fontWeight = FontWeight.Bold,
         fontSize = 19.sp,
-        lineHeight = 25.sp,
-        color = InkDark
+        lineHeight = 25.sp
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
-        lineHeight = 22.sp,
-        color = InkDark
+        lineHeight = 22.sp
     ),
     bodyMedium = TextStyle(
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
-        lineHeight = 20.sp,
-        color = InkDark
+        lineHeight = 20.sp
     ),
     bodySmall = TextStyle(
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 16.sp,
-        color = InkMuted
+        lineHeight = 16.sp
     ),
     labelMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,

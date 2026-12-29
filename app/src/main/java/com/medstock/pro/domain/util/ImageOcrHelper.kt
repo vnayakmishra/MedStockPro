@@ -208,16 +208,67 @@ object ImageOcrHelper {
         val text = res.rowText
         val charCount = text.count { it.isLetterOrDigit() }
         val digitMatches = Regex("""\b\d{1,5}[.,]\d{2}\b""").findAll(text).count() * 25
-        val dateMatches = Regex("""\b(?:0?[1-9]|1[0-2])[/\-.](?:20\d{2}|\d{2})\b""").findAll(text).count() * 20
-        val keywordHits = Regex("""(?i)\b(?:mrp|batch|mfg|mfd|exp|gst|qty|rate|hsn|net|gel|tab|cap|syp|cream|wash)\b""").findAll(text).count() * 12
-        return charCount + digitMatches + dateMatches + keywordHits
+        val unitSlashMatches = Regex("""(?i)\b\d{1,5}\s*/\s*(?:test|strip|pack|tab|cap|card|kit|pc|pcs|unit|bottle|tube|vial|box|-)\b""").findAll(text).count() * 28
+        val dateMatches = Regex("""\b(?:0?[1-9]|1[0-2])[/\-.](?:20\d{2}|\d{2})\b""").findAll(text).count() * 22
+        val keywordHits = Regex("""(?i)\b(?:mrp|batch|lot|mfg|mfd|exp|gst|qty|rate|hsn|net|gel|tab|cap|syp|cream|wash)\b""").findAll(text).count() * 14
+        return charCount + digitMatches + unitSlashMatches + dateMatches + keywordHits
+    }
+
+    /**
+     * Connects separated dots in dot-matrix inkjet stamps (like "HP C2505088", "05-2025", "60/Test")
+     * using a fast grayscale 3x3 min-filter (morphological dilation of dark ink) + contrast boost.
+     * Runs only on photo fallback passes so live preview battery stays untouched.
+     */
+    fun createDotMatrixEnhancedBitmap(src: Bitmap, maxDim: Int = 1400): Bitmap? {
+        return runCatching {
+            val scale = (maxDim.toFloat() / maxOf(src.width, src.height).coerceAtLeast(1)).coerceAtMost(1f)
+            val w = (src.width * scale).toInt().coerceAtLeast(16)
+            val h = (src.height * scale).toInt().coerceAtLeast(16)
+            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(src, w, h, true) else src
+            val grayBmp = createHighContrastBitmap(scaled, contrast = 1.65f, brightness = -25f) ?: run {
+                if (scaled !== src) scaled.recycle()
+                return@runCatching null
+            }
+            if (scaled !== src) scaled.recycle()
+
+            val pixels = IntArray(w * h)
+            val outPixels = IntArray(w * h)
+            grayBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            grayBmp.recycle()
+
+            // 3x3 cross min-filter darkens gaps between adjacent ink dots to form solid strokes
+            for (y in 0 until h) {
+                val rowOff = y * w
+                val upOff = (y - 1).coerceAtLeast(0) * w
+                val dnOff = (y + 1).coerceAtMost(h - 1) * w
+                for (x in 0 until w) {
+                    val l = (x - 1).coerceAtLeast(0)
+                    val r = (x + 1).coerceAtMost(w - 1)
+                    var minLum = pixels[rowOff + x] and 0xFF
+                    val u = pixels[upOff + x] and 0xFF
+                    val d = pixels[dnOff + x] and 0xFF
+                    val lf = pixels[rowOff + l] and 0xFF
+                    val rt = pixels[rowOff + r] and 0xFF
+                    if (u < minLum) minLum = u
+                    if (d < minLum) minLum = d
+                    if (lf < minLum) minLum = lf
+                    if (rt < minLum) minLum = rt
+                    val v = minLum
+                    outPixels[rowOff + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+            }
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                setPixels(outPixels, 0, w, 0, 0, w, h)
+            }
+        }.getOrNull()
     }
 
     /**
      * Full multi-pass layout-aware OCR pass for product packaging:
      * 1. Original high-res image (up to 2600px)
-     * 2. High-contrast grayscale enhancement (recovers faded/dot-matrix/glossy stamps)
-     * 3. Automatic 90°/270° rotated fallback for sideways/vertical packaging
+     * 2. High-contrast grayscale enhancement (recovers faded prints & glossy blister packs)
+     * 3. Dot-matrix ink-bridging pass (joins dots in "HP C2505088", "05-2025", "60/Test")
+     * 4. Automatic 90°/270° rotated fallback for sideways/vertical packaging
      */
     suspend fun recognizeLayoutFromUri(
         context: Context,
@@ -249,7 +300,31 @@ object ImageOcrHelper {
                 }
             }
 
-            // Pass 3: rotation fallback ONLY if still weak/sparse (vertical/sideways photos)
+            // Pass 3: dot-matrix ink-bridging pass for embossed/inkjet LOT, MFG, EXP & MRP stamps
+            val hasDotMatrixLabel = Regex("""(?i)\b(?:lot|batch|b\.?no|mfg|mfd|exp|mrp)\b""").containsMatchIn(best.rowText)
+            val parsedSoFar = ProductLabelOcrParser.parseTokens(best.tokens, best.rowText)
+            val missingCoreStamp = parsedSoFar.batchNumber == null || parsedSoFar.mrp == null || parsedSoFar.expiryLabel == null
+            if (hasDotMatrixLabel && missingCoreStamp) {
+                val bridged = withContext(Dispatchers.IO) { createDotMatrixEnhancedBitmap(bitmap, maxDim = 1400) }
+                if (bridged != null) {
+                    try {
+                        val cand = runRecognizer(recognizer, bridged)
+                        val candParsed = ProductLabelOcrParser.parseTokens(cand.tokens, cand.rowText)
+                        val gainedField = (parsedSoFar.batchNumber == null && candParsed.batchNumber != null) ||
+                            (parsedSoFar.mrp == null && candParsed.mrp != null) ||
+                            (parsedSoFar.expiryLabel == null && candParsed.expiryLabel != null)
+                        val candScore = ocrQualityScore(cand)
+                        if (gainedField || candScore > bestScore) {
+                            best = cand
+                            bestScore = candScore
+                        }
+                    } finally {
+                        bridged.recycle()
+                    }
+                }
+            }
+
+            // Pass 4: rotation fallback ONLY if still weak/sparse (vertical/sideways photos)
             if (best.tokens.sumOf { it.text.length } < 28) {
                 for (angle in floatArrayOf(90f, 270f)) {
                     val rotated = runCatching {

@@ -202,6 +202,11 @@ fun InventoryScreen(
                     )
                 }
                 AssistChip(
+                    onClick = onOpenCatalogue,
+                    label = { Text(if (catalogueCount > 0) "Catalogue ($catalogueCount)" else "Catalogue / List", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp), tint = TealPrimary) }
+                )
+                AssistChip(
                     onClick = onOpenExpiry,
                     label = { Text("Expiry View", fontSize = 12.sp) },
                     leadingIcon = { Icon(Icons.Default.EventBusy, contentDescription = null, modifier = Modifier.size(16.dp), tint = WarnAmber) }
