@@ -970,4 +970,177 @@ class PharmacyRepository(
             )
         }
     }
+
+    /**
+     * Atomically records a Sale Return (Credit Note prefixed "CN-"):
+     * - Restores returned units back into their original batch
+     * - Inserts negative CN- SaleInvoiceEntity & SaleItemEntity rows so Profit, Daybook & GSTR-1 adjust automatically
+     * - Credits customer ledger when refundMode == "CREDIT" (or original sale was on credit)
+     */
+    suspend fun createSaleReturnCreditNote(
+        original: SaleInvoiceEntity,
+        originalItems: List<SaleItemEntity>,
+        returnUnitsByItemId: Map<Long, Int>,
+        refundMode: String, // "CASH", "UPI", "CARD", "CREDIT"
+        notes: String = ""
+    ): SaleInvoiceEntity = db.withTransaction {
+        val now = System.currentTimeMillis()
+        val chosen = originalItems.mapNotNull { item ->
+            val retQty = (returnUnitsByItemId[item.id] ?: 0).coerceIn(0, item.qtyUnits)
+            if (retQty <= 0) null else item to retQty
+        }
+        require(chosen.isNotEmpty()) { "Select at least one item quantity to return." }
+
+        var subTotal = 0.0
+        var gstTotal = 0.0
+        var costTotal = 0.0
+        var profitTotal = 0.0
+
+        val returnItems = mutableListOf<SaleItemEntity>()
+        for ((item, retQty) in chosen) {
+            val ratio = retQty.toDouble() / item.qtyUnits.coerceAtLeast(1).toDouble()
+            val lineTotal = -FormatUtils.round2(item.lineTotal * ratio)
+            val lineGst = -FormatUtils.round2(item.gstAmount * ratio)
+            val lineTaxable = FormatUtils.round2(lineTotal - lineGst)
+            val lineCost = -FormatUtils.round2(item.costPerUnitSnapshot * retQty)
+            val lineProfit = -FormatUtils.round2(item.lineProfit * ratio)
+
+            subTotal += lineTotal
+            gstTotal += lineGst
+            costTotal += lineCost
+            profitTotal += lineProfit
+
+            // Restore returned stock to original batch
+            val batch = db.batchDao().getBatchById(item.batchId)
+            if (batch != null) {
+                db.batchDao().updateBatch(
+                    batch.copy(
+                        quantityUnits = batch.quantityUnits + retQty,
+                        sync = batch.sync.copy(updatedAt = now, syncStatus = SyncMeta.STATUS_PENDING)
+                    )
+                )
+            }
+
+            returnItems.add(
+                item.copy(
+                    id = 0L,
+                    saleInvoiceId = 0L,
+                    qtyUnits = -retQty,
+                    taxableAmount = lineTaxable,
+                    gstAmount = lineGst,
+                    lineTotal = lineTotal,
+                    lineProfit = lineProfit
+                )
+            )
+        }
+
+        val totalAmount = FormatUtils.round2(subTotal)
+        val totalGst = FormatUtils.round2(gstTotal)
+        val cgst = FormatUtils.round2(totalGst / 2.0)
+        val sgst = FormatUtils.round2(totalGst - cgst)
+        val taxable = FormatUtils.round2(totalAmount - totalGst)
+        val mode = refundMode.uppercase()
+        val paidAmt = if (mode == "CREDIT") 0.0 else totalAmount // negative refund for Cash/UPI/Card
+        val cnNumber = "CN-${original.invoiceNumber}-${now % 1000}"
+
+        val cnInvoice = SaleInvoiceEntity(
+            invoiceNumber = cnNumber,
+            customerId = original.customerId,
+            customerName = original.customerName,
+            customerPhone = original.customerPhone,
+            doctorName = original.doctorName,
+            invoiceDateMillis = now,
+            subTotal = totalAmount,
+            discountAmount = 0.0,
+            taxableAmount = taxable,
+            cgstAmount = cgst,
+            sgstAmount = sgst,
+            gstAmount = totalGst,
+            roundOff = 0.0,
+            totalAmount = totalAmount,
+            paidAmount = paidAmt,
+            paymentMode = mode,
+            paymentStatus = if (mode == "CREDIT") "CREDIT" else "PAID",
+            totalCostAmount = FormatUtils.round2(costTotal),
+            grossProfitAmount = FormatUtils.round2(profitTotal),
+            notes = notes.ifBlank { "Return against ${original.invoiceNumber}" }
+        )
+
+        val cnId = db.saleDao().insertInvoice(cnInvoice)
+        db.saleDao().insertItems(returnItems.map { it.copy(saleInvoiceId = cnId) })
+
+        if (original.customerId != null && mode == "CREDIT") {
+            db.partyTransactionDao().insertTransaction(
+                PartyTransactionEntity(
+                    partyId = original.customerId,
+                    dateMillis = now,
+                    txType = PartyTransactionEntity.TX_ADJUSTMENT,
+                    amount = totalAmount, // negative -> reduces customer balance owed!
+                    paymentMode = "CREDIT",
+                    referenceNo = cnNumber,
+                    linkedInvoiceId = cnId,
+                    notes = "Sale return credit note against ${original.invoiceNumber}"
+                )
+            )
+        }
+
+        cnInvoice.copy(id = cnId)
+    }
+
+    /**
+     * Atomically records a Purchase Return (Debit Note) against a supplier purchase bill:
+     * - Deducts returned packs from matching batch safely (never goes negative)
+     * - Inserts negative supplier ledger transaction reducing payable balance
+     */
+    suspend fun createPurchaseReturnDebitNote(
+        original: PurchaseInvoiceEntity,
+        originalItems: List<PurchaseItemEntity>,
+        returnPacksByItemId: Map<Long, Int>,
+        notes: String = ""
+    ): Double = db.withTransaction {
+        val now = System.currentTimeMillis()
+        var debitTotal = 0.0
+        val returnedNames = mutableListOf<String>()
+
+        for (item in originalItems) {
+            val retPacks = (returnPacksByItemId[item.id] ?: 0).coerceIn(0, item.qtyPacks)
+            if (retPacks <= 0) continue
+
+            val batch = db.batchDao().findBatch(item.productId, item.batchNumber)
+            val unitsPerPack = (db.productDao().getProductById(item.productId)?.unitsPerPack ?: 1).coerceAtLeast(1)
+            val deductUnits = retPacks * unitsPerPack
+            if (batch != null) {
+                val safeQty = (batch.quantityUnits - deductUnits).coerceAtLeast(0)
+                db.batchDao().updateBatch(
+                    batch.copy(
+                        quantityUnits = safeQty,
+                        sync = batch.sync.copy(updatedAt = now, syncStatus = SyncMeta.STATUS_PENDING)
+                    )
+                )
+            }
+            val unitGross = if (item.qtyPacks > 0) item.lineTotal / item.qtyPacks else item.ptrPerPack
+            debitTotal += FormatUtils.round2(unitGross * retPacks)
+            returnedNames.add("${item.productName} x$retPacks")
+        }
+
+        require(debitTotal > 0.0) { "Select at least one item pack to return to supplier." }
+        val finalDebit = FormatUtils.round2(debitTotal)
+        val dnRef = "DN-${original.invoiceNumber}-${now % 1000}"
+
+        if (original.supplierId != null) {
+            db.partyTransactionDao().insertTransaction(
+                PartyTransactionEntity(
+                    partyId = original.supplierId,
+                    dateMillis = now,
+                    txType = PartyTransactionEntity.TX_EXPIRY_RETURN,
+                    amount = -finalDebit, // lowers amount owed to supplier!
+                    paymentMode = "CREDIT",
+                    referenceNo = dnRef,
+                    linkedInvoiceId = original.id,
+                    notes = notes.ifBlank { "Debit note ($dnRef): ${returnedNames.joinToString(", ")}" }
+                )
+            )
+        }
+        finalDebit
+    }
 }

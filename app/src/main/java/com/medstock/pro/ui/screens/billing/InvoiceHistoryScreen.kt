@@ -216,14 +216,19 @@ fun InvoiceHistoryScreen(
 @Composable
 fun PurchaseDetailDialog(
     preview: PurchasePreviewState,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onCreatePurchaseReturn: (returnPacksByItemId: Map<Long, Int>, notes: String) -> Unit = { _, _ -> }
 ) {
     val inv = preview.invoice
+    var showReturnMode by remember { mutableStateOf(false) }
+    val returnQtyMap = remember(inv.id) { mutableStateMapOf<Long, Int>() }
+    var returnNotes by remember(inv.id) { mutableStateOf("") }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {
-                Text("Purchase ${inv.invoiceNumber}", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text(if (showReturnMode) "Debit Note — ${inv.invoiceNumber}" else "Purchase ${inv.invoiceNumber}", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Text("${inv.supplierName} • ${FormatUtils.formatDate(inv.invoiceDateMillis)}", fontSize = 12.sp, color = InkMuted)
             }
         },
@@ -234,38 +239,93 @@ fun PurchaseDetailDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    StatusBadge(inv.paymentStatus, if (inv.paymentStatus == "PAID") ProfitGreen else WarnAmber, if (inv.paymentStatus == "PAID") ProfitGreenBg else WarnAmberBg)
-                    Text("Total ${FormatUtils.formatInr(inv.totalAmount)}", fontWeight = FontWeight.Bold, color = TealDark)
-                }
-                Text(
-                    "Subtotal ${FormatUtils.formatInr(inv.subTotal)} • Disc -${FormatUtils.formatInr(inv.discountAmount)} • GST ${FormatUtils.formatInr(inv.gstAmount)} • Paid ${FormatUtils.formatInr(inv.paidAmount)}",
-                    fontSize = 11.sp,
-                    color = InkMuted
-                )
-                HorizontalDivider(color = BorderLight)
-                if (preview.items.isEmpty()) {
-                    Text("No line items recorded.", fontSize = 12.sp, color = InkMuted)
-                } else {
+                if (showReturnMode) {
+                    Text("Select packs to return to ${inv.supplierName}. Stock will be deducted and supplier payable reduced.", fontSize = 11.sp, color = InkMuted)
                     preview.items.forEach { item ->
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(item.productName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                                Text(FormatUtils.formatInr(item.lineTotal), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        val curRet = returnQtyMap[item.id] ?: 0
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.productName, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                Text("Bought: ${item.qtyPacks} pks • B:${item.batchNumber}", fontSize = 10.sp, color = InkMuted)
                             }
-                            Text(
-                                "B:${item.batchNumber} • Exp:${item.expiryLabel} • Qty ${item.qtyPacks}${if (item.freePacks > 0) "+${item.freePacks}F" else ""} • PTR ₹${"%.2f".format(item.ptrPerPack)} • MRP ₹${"%.2f".format(item.mrpPerPack)} • GST ${item.gstPercent.toInt()}%",
-                                fontSize = 11.sp,
-                                color = InkMuted
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { returnQtyMap[item.id] = (curRet - 1).coerceAtLeast(0) },
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.size(30.dp)
+                                ) { Text("-", fontWeight = FontWeight.Bold, color = DangerRed) }
+                                Text("$curRet", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                TextButton(
+                                    onClick = { returnQtyMap[item.id] = (curRet + 1).coerceAtMost(item.qtyPacks) },
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.size(30.dp)
+                                ) { Text("+", fontWeight = FontWeight.Bold, color = TealPrimary) }
+                            }
                         }
                         HorizontalDivider(color = BorderLight)
+                    }
+                    OutlinedTextField(
+                        value = returnNotes,
+                        onValueChange = { returnNotes = it },
+                        label = { Text("Reason / Note (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        StatusBadge(inv.paymentStatus, if (inv.paymentStatus == "PAID") ProfitGreen else WarnAmber, if (inv.paymentStatus == "PAID") ProfitGreenBg else WarnAmberBg)
+                        Text("Total ${FormatUtils.formatInr(inv.totalAmount)}", fontWeight = FontWeight.Bold, color = TealDark)
+                    }
+                    Text(
+                        "Subtotal ${FormatUtils.formatInr(inv.subTotal)} • Disc -${FormatUtils.formatInr(inv.discountAmount)} • GST ${FormatUtils.formatInr(inv.gstAmount)} • Paid ${FormatUtils.formatInr(inv.paidAmount)}",
+                        fontSize = 11.sp,
+                        color = InkMuted
+                    )
+                    HorizontalDivider(color = BorderLight)
+                    if (preview.items.isEmpty()) {
+                        Text("No line items recorded.", fontSize = 12.sp, color = InkMuted)
+                    } else {
+                        preview.items.forEach { item ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(item.productName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                    Text(FormatUtils.formatInr(item.lineTotal), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                                Text(
+                                    "B:${item.batchNumber} • Exp:${item.expiryLabel} • Qty ${item.qtyPacks}${if (item.freePacks > 0) "+${item.freePacks}F" else ""} • PTR ₹${"%.2f".format(item.ptrPerPack)} • MRP ₹${"%.2f".format(item.mrpPerPack)} • GST ${item.gstPercent.toInt()}%",
+                                    fontSize = 11.sp,
+                                    color = InkMuted
+                                )
+                            }
+                            HorizontalDivider(color = BorderLight)
+                        }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            if (showReturnMode) {
+                Button(
+                    enabled = returnQtyMap.values.any { it > 0 },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    onClick = { onCreatePurchaseReturn(returnQtyMap.toMap(), returnNotes.trim()) }
+                ) { Text("Create Debit Note") }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+        dismissButton = {
+            if (showReturnMode) {
+                TextButton(onClick = { showReturnMode = false }) { Text("Cancel") }
+            } else if (preview.items.isNotEmpty()) {
+                TextButton(onClick = { showReturnMode = true }) {
+                    Text("Return / DN", color = DangerRed, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     )
 }

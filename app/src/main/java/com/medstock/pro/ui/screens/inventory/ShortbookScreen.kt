@@ -35,6 +35,7 @@ import com.medstock.pro.ui.theme.*
 fun ShortbookScreen(
     storeName: String,
     inventory: List<ProductWithBatches>,
+    suppliers: List<com.medstock.pro.data.local.entity.PartyEntity> = emptyList(),
     promiseOrders: List<PromiseOrderItem> = emptyList(),
     onAddPromiseOrder: (name: String, qty: Int, note: String) -> Unit = { _, _, _ -> },
     onRemovePromiseOrder: (Int) -> Unit = {},
@@ -46,12 +47,14 @@ fun ShortbookScreen(
     }
     val customQtyMap = remember { mutableStateMapOf<Long, Int>() }
     var showAddPromise by remember { mutableStateOf(false) }
+    var selectedSupplier by remember { mutableStateOf<com.medstock.pro.data.local.entity.PartyEntity?>(null) }
+    var showSupplierMenu by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = AppBg,
         topBar = {
             TopAppBar(
-                title = { Text("Shortbook & Orders") },
+                title = { Text("Shortbook & Auto-PO") },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
                 },
@@ -66,34 +69,64 @@ fun ShortbookScreen(
         bottomBar = {
             if (shortItems.isNotEmpty() || promiseOrders.isNotEmpty()) {
                 Surface(color = CardBg, shadowElevation = 8.dp) {
-                    Button(
-                        onClick = {
-                            val po = buildString {
-                                appendLine("Purchase Order — $storeName")
-                                appendLine("Date: ${FormatUtils.formatDate(System.currentTimeMillis())}")
-                                appendLine("------------------------")
-                                shortItems.forEachIndexed { idx, pwb ->
-                                    val orderQty = customQtyMap[pwb.product.id] ?: (pwb.product.reorderLevel * 2).coerceAtLeast(10)
-                                    appendLine("${idx + 1}. ${pwb.product.name} — $orderQty ${pwb.product.packUnit}s")
-                                }
-                                promiseOrders.forEach { poItem ->
-                                    appendLine("* ${poItem.name} — ${poItem.qty} pcs (${poItem.customerNote.ifBlank { "Customer Request" }})")
-                                }
-                                appendLine("------------------------")
-                                appendLine("Please confirm availability & rate.")
-                            }
-                            PdfInvoiceGenerator.shareText(context, po, "Send Shortbook Order via WhatsApp")
-                        },
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp)
-                            .navigationBarsPadding()
-                            .height(50.dp),
-                        shape = RoundedCornerShape(14.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .navigationBarsPadding(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Send Order on WhatsApp (${shortItems.size + promiseOrders.size})", fontWeight = FontWeight.Bold)
+                        if (suppliers.isNotEmpty()) {
+                            Box {
+                                OutlinedButton(
+                                    onClick = { showSupplierMenu = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Default.LocalShipping, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        selectedSupplier?.let { "Supplier: ${it.name}" } ?: "Select Supplier (Optional)",
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                DropdownMenu(expanded = showSupplierMenu, onDismissRequest = { showSupplierMenu = false }) {
+                                    DropdownMenuItem(text = { Text("Any Supplier (Share sheet)") }, onClick = { selectedSupplier = null; showSupplierMenu = false })
+                                    suppliers.forEach { sup ->
+                                        DropdownMenuItem(
+                                            text = { Text(sup.name + if (sup.phone.isNotBlank()) " (${sup.phone})" else "") },
+                                            onClick = { selectedSupplier = sup; showSupplierMenu = false }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                val po = com.medstock.pro.domain.util.PharmacyProUtils.buildSupplierPurchaseOrderText(
+                                    storeName = storeName,
+                                    supplierName = selectedSupplier?.name.orEmpty(),
+                                    shortItems = shortItems,
+                                    promiseOrders = promiseOrders,
+                                    qtyOverrides = customQtyMap
+                                )
+                                val phone = selectedSupplier?.phone.orEmpty()
+                                if (phone.isNotBlank()) {
+                                    PdfInvoiceGenerator.shareWhatsAppDirect(context, phone, po)
+                                } else {
+                                    PdfInvoiceGenerator.shareText(context, po, "Send Shortbook Order via WhatsApp")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Send PO on WhatsApp (${shortItems.size + promiseOrders.size})",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }

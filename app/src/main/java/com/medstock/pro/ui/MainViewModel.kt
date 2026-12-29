@@ -903,4 +903,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PdfInvoiceGenerator.shareFile(context, file, "text/csv", "Export Preloaded Medicine Catalogue CSV")
         }
     }
+
+    // ---- LocalWell-inspired Pro Suite (Returns, GSTR-1, Schedule H/H1/X) ----
+    fun createSaleReturn(
+        preview: InvoicePreviewState,
+        returnUnitsByItemId: Map<Long, Int>,
+        refundMode: String,
+        notes: String = "",
+        onDone: () -> Unit = {}
+    ) {
+        launchSafe("Could not create credit note") {
+            val cn = withContext(Dispatchers.IO) {
+                repo.createSaleReturnCreditNote(
+                    original = preview.invoice,
+                    originalItems = preview.items,
+                    returnUnitsByItemId = returnUnitsByItemId,
+                    refundMode = refundMode,
+                    notes = notes
+                )
+            }
+            invoicePreviewCache.clear()
+            _invoicePreview.value = null
+            emitMessage("Credit Note ${cn.invoiceNumber} created — stock restored")
+            refreshSyncSummary()
+            onDone()
+        }
+    }
+
+    fun createPurchaseReturn(
+        preview: PurchasePreviewState,
+        returnPacksByItemId: Map<Long, Int>,
+        notes: String = "",
+        onDone: () -> Unit = {}
+    ) {
+        launchSafe("Could not create debit note") {
+            val debit = withContext(Dispatchers.IO) {
+                repo.createPurchaseReturnDebitNote(
+                    original = preview.invoice,
+                    originalItems = preview.items,
+                    returnPacksByItemId = returnPacksByItemId,
+                    notes = notes
+                )
+            }
+            purchasePreviewCache.clear()
+            _purchasePreview.value = null
+            emitMessage("Debit Note ${FormatUtils.formatInr(debit)} created — supplier balance updated")
+            refreshSyncSummary()
+            onDone()
+        }
+    }
+
+    fun exportGstr1Csv(
+        context: Context,
+        filteredSales: List<SaleInvoiceEntity>,
+        allSaleItems: List<SaleItemEntity>
+    ) {
+        launchSafe("GSTR-1 export failed") {
+            val file = withContext(Dispatchers.IO) {
+                val ids = filteredSales.map { it.id }.toSet()
+                val slabs = PharmacyProUtils.computeGstSlabs(allSaleItems, ids)
+                val hsn = PharmacyProUtils.computeHsnSummary(allSaleItems, ids)
+                val csv = PharmacyProUtils.buildGstr1Csv(slabs, hsn)
+                File(context.cacheDir, "medstock_gstr1_${System.currentTimeMillis()}.csv").apply {
+                    writeText(csv, Charsets.UTF_8)
+                }
+            }
+            PdfInvoiceGenerator.shareFile(context, file, "text/csv", "Share GSTR-1 / HSN Summary CSV")
+        }
+    }
+
+    fun exportScheduleRegisterCsv(
+        context: Context,
+        filteredSales: List<SaleInvoiceEntity>,
+        allSaleItems: List<SaleItemEntity>
+    ) {
+        launchSafe("Schedule Register export failed") {
+            val file = withContext(Dispatchers.IO) {
+                val productsById = inventory.value.associate { it.product.id to it.product }
+                val rows = PharmacyProUtils.buildScheduleRegister(filteredSales, allSaleItems, productsById)
+                val csv = PharmacyProUtils.buildScheduleRegisterCsv(rows)
+                File(context.cacheDir, "medstock_schedule_register_${System.currentTimeMillis()}.csv").apply {
+                    writeText(csv, Charsets.UTF_8)
+                }
+            }
+            PdfInvoiceGenerator.shareFile(context, file, "text/csv", "Share Schedule H / H1 / X Register CSV")
+        }
+    }
 }

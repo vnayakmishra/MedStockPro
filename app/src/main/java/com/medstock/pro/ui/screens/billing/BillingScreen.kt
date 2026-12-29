@@ -932,7 +932,8 @@ fun InvoicePreviewDialog(
     onShareThermal58: () -> Unit,
     onShareThermal80: () -> Unit,
     onShareWhatsAppText: () -> Unit,
-    onRepeatBill: () -> Unit = {}
+    onRepeatBill: () -> Unit = {},
+    onCreateSaleReturn: (returnUnitsByItemId: Map<Long, Int>, refundMode: String, notes: String) -> Unit = { _, _, _ -> }
 ) {
     val inv = preview.invoice
     val receiptText = remember(preview, storeProfile) {
@@ -940,6 +941,7 @@ fun InvoicePreviewDialog(
     }
     var showQr by remember { mutableStateOf(false) }
     var isEditing by remember { mutableStateOf(false) }
+    var showReturnDialog by remember { mutableStateOf(false) }
 
     // Editable fields synced when switching previewed invoice
     var editInvNo by remember(inv.id, inv.invoiceNumber) { mutableStateOf(inv.invoiceNumber) }
@@ -1113,15 +1115,31 @@ fun InvoicePreviewDialog(
                         }
                     }
 
-                    // Explicit Edit Bill button BEFORE sharing
-                    OutlinedButton(
-                        onClick = { isEditing = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Edit Bill (Date / No. / Patient / Doctor)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    // Explicit Edit Bill & Return / Credit Note buttons
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { isEditing = true },
+                            modifier = Modifier.weight(1.3f),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Edit Bill", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+                        }
+                        if (!inv.invoiceNumber.startsWith("CN-", ignoreCase = true) && preview.items.any { it.qtyUnits > 0 }) {
+                            OutlinedButton(
+                                onClick = { showReturnDialog = true },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = DangerRed)
+                            ) {
+                                Icon(Icons.Default.AssignmentReturn, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Return", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
                     }
 
                     // Explicit Share buttons — only share when the user taps!
@@ -1194,4 +1212,84 @@ fun InvoicePreviewDialog(
             }
         }
     )
+
+    if (showReturnDialog) {
+        val retMap = remember(inv.id) { mutableStateMapOf<Long, Int>() }
+        var refundMode by remember(inv.id) { mutableStateOf(if (inv.paymentMode == "CREDIT") "CREDIT" else inv.paymentMode) }
+        var retNotes by remember(inv.id) { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showReturnDialog = false },
+            title = { Text("Sale Return / Credit Note", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Select units returned against ${inv.invoiceNumber}. Stock goes back to the batch & Daybook/Profit adjust automatically.",
+                        fontSize = 11.sp,
+                        color = InkMuted
+                    )
+                    preview.items.filter { it.qtyUnits > 0 }.forEach { item ->
+                        val cur = retMap[item.id] ?: 0
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.productName, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                Text("Sold: ${item.qtyUnits} units • B:${item.batchNumber}", fontSize = 10.sp, color = InkMuted)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { retMap[item.id] = (cur - 1).coerceAtLeast(0) },
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.size(30.dp)
+                                ) { Text("-", fontWeight = FontWeight.Bold, color = DangerRed) }
+                                Text("$cur", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                TextButton(
+                                    onClick = { retMap[item.id] = (cur + 1).coerceAtMost(item.qtyUnits) },
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.size(30.dp)
+                                ) { Text("+", fontWeight = FontWeight.Bold, color = TealPrimary) }
+                            }
+                        }
+                        HorizontalDivider(color = BorderLight)
+                    }
+                    Text("Refund Mode:", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        listOf("CASH", "UPI", "CARD", "CREDIT").forEach { mode ->
+                            FilterChip(
+                                selected = refundMode == mode,
+                                onClick = { refundMode = mode },
+                                label = { Text(mode, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = retNotes,
+                        onValueChange = { retNotes = it },
+                        label = { Text("Return Reason (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = retMap.values.any { it > 0 },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                    onClick = {
+                        showReturnDialog = false
+                        onCreateSaleReturn(retMap.toMap(), refundMode, retNotes.trim())
+                    }
+                ) { Text("Create Credit Note") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReturnDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }

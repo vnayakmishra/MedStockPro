@@ -221,6 +221,7 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
             composable(Routes.PARTIES) {
                 PartiesScreen(
                     parties = parties,
+                    storeName = storeProfile.storeName,
                     onOpenParty = { id -> navController.navigate(Routes.partyDetail(id)) },
                     onSaveParty = { party -> vm.saveParty(party) },
                     onDeleteParty = { party -> vm.deleteParty(party.id, party.name) }
@@ -258,8 +259,11 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
                     sales = sales,
                     saleItems = saleItems,
                     purchases = purchases,
+                    inventory = inventory,
                     onExportSalesCsv = { vm.exportCsv(context, "SALES") },
                     onExportInventoryCsv = { vm.exportCsv(context, "INVENTORY") },
+                    onExportGstr1 = { filtered -> vm.exportGstr1Csv(context, filtered, saleItems) },
+                    onExportScheduleRegister = { filtered -> vm.exportScheduleRegisterCsv(context, filtered, saleItems) },
                     onOpenInvoice = { vm.openInvoicePreview(it) }
                 )
             }
@@ -514,6 +518,7 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
                 ShortbookScreen(
                     storeName = storeProfile.storeName,
                     inventory = inventory,
+                    suppliers = parties.filter { it.party.type == PartyEntity.TYPE_SUPPLIER }.map { it.party },
                     promiseOrders = promiseOrders,
                     onAddPromiseOrder = { n, q, note -> vm.addPromiseOrder(n, q, note) },
                     onRemovePromiseOrder = { id -> vm.removePromiseOrder(id) },
@@ -595,6 +600,9 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
                         launchSingleTop = true
                     }
                 }
+            },
+            onCreateSaleReturn = { retUnits, refundMode, notes ->
+                vm.createSaleReturn(preview, retUnits, refundMode, notes)
             }
         )
     }
@@ -602,7 +610,10 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
     purchasePreview?.let { preview ->
         com.medstock.pro.ui.screens.billing.PurchaseDetailDialog(
             preview = preview,
-            onDismiss = { vm.closePurchasePreview() }
+            onDismiss = { vm.closePurchasePreview() },
+            onCreatePurchaseReturn = { retPacks, notes ->
+                vm.createPurchaseReturn(preview, retPacks, notes)
+            }
         )
     }
 }

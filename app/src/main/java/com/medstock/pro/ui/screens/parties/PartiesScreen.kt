@@ -29,6 +29,7 @@ import com.medstock.pro.ui.theme.*
 @Composable
 fun PartiesScreen(
     parties: List<PartyWithBalance>,
+    storeName: String = "MedStock Pro",
     onOpenParty: (Long) -> Unit,
     onSaveParty: (PartyEntity) -> Unit,
     onDeleteParty: (PartyEntity) -> Unit

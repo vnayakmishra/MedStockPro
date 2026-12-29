@@ -44,11 +44,15 @@ fun ReportsScreen(
     sales: List<SaleInvoiceEntity>,
     saleItems: List<SaleItemEntity>,
     purchases: List<PurchaseInvoiceEntity>,
+    inventory: List<com.medstock.pro.data.model.ProductWithBatches> = emptyList(),
     onExportSalesCsv: () -> Unit,
     onExportInventoryCsv: () -> Unit,
+    onExportGstr1: (List<SaleInvoiceEntity>) -> Unit = {},
+    onExportScheduleRegister: (List<SaleInvoiceEntity>) -> Unit = {},
     onOpenInvoice: (SaleInvoiceEntity) -> Unit
 ) {
-    var range by remember { mutableStateOf(ReportRange.WEEK) }
+    var range by remember { mutableStateOf(ReportRange.TODAY) }
+    var showScheduleDialog by remember { mutableStateOf(false) }
 
     val cutoff = remember(range) {
         when (val d = range.days) {
@@ -61,6 +65,14 @@ fun ReportsScreen(
     val filteredSales = remember(sales, cutoff) { sales.filter { it.invoiceDateMillis >= cutoff } }
     val filteredSaleIds = remember(filteredSales) { filteredSales.map { it.id }.toSet() }
     val filteredPurchases = remember(purchases, cutoff) { purchases.filter { it.invoiceDateMillis >= cutoff } }
+    val daybook = remember(filteredSales) { com.medstock.pro.domain.util.PharmacyProUtils.computeDaybook(filteredSales) }
+    val gstSlabs = remember(saleItems, filteredSaleIds) {
+        com.medstock.pro.domain.util.PharmacyProUtils.computeGstSlabs(saleItems, filteredSaleIds)
+    }
+    val scheduleRows = remember(filteredSales, saleItems, inventory) {
+        val byId = inventory.associate { it.product.id to it.product }
+        com.medstock.pro.domain.util.PharmacyProUtils.buildScheduleRegister(filteredSales, saleItems, byId)
+    }
 
     val summary = remember(filteredSales, filteredPurchases) {
         val totalSales = filteredSales.sumOf { it.totalAmount }
@@ -110,6 +122,38 @@ fun ReportsScreen(
             .take(6)
     }
 
+    if (showScheduleDialog) {
+        AlertDialog(
+            onDismissRequest = { showScheduleDialog = false },
+            title = { Text("Schedule H / H1 / X Register (${scheduleRows.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                if (scheduleRows.isEmpty()) {
+                    Text("No Schedule H / H1 / X medicines sold in ${range.label}.", fontSize = 13.sp, color = InkMuted)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(scheduleRows.take(50)) { row ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text("${row.productName} (Sch ${row.scheduleType})", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("Pt: ${row.patientName} • Dr: ${row.doctorName}", fontSize = 11.sp, color = InkDark)
+                                Text("${FormatUtils.formatShortDate(row.dateMillis)} • ${row.invoiceNumber} • B:${row.batchNumber} • Qty ${row.qtyUnits}", fontSize = 10.sp, color = InkMuted)
+                                HorizontalDivider(modifier = Modifier.padding(top = 6.dp), color = BorderLight)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(enabled = scheduleRows.isNotEmpty(), onClick = {
+                    showScheduleDialog = false
+                    onExportScheduleRegister(filteredSales)
+                }) { Text("Export CSV") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showScheduleDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -124,11 +168,11 @@ fun ReportsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("Profit & GST Reports", style = MaterialTheme.typography.titleLarge)
-                    Text("Real batch-cost profit snapshots", style = MaterialTheme.typography.bodySmall)
+                    Text("Profit, Daybook & GST", style = MaterialTheme.typography.titleLarge)
+                    Text("Galla closing, GSTR-1 & Schedule H register", style = MaterialTheme.typography.bodySmall)
                 }
                 IconButton(onClick = onExportSalesCsv) {
-                    Icon(Icons.Default.Download, contentDescription = "Export CSV", tint = TealPrimary)
+                    Icon(Icons.Default.Download, contentDescription = "Export Sales CSV", tint = TealPrimary)
                 }
             }
         }
@@ -155,9 +199,9 @@ fun ReportsScreen(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricCard(
-                    title = "Total Sales",
+                    title = "Net Sales",
                     value = FormatUtils.formatInrCompact(totalSales),
-                    subtitle = "${filteredSales.size} invoices",
+                    subtitle = "${daybook.invoiceCount} bills" + if (daybook.returnCount > 0) " • ${daybook.returnCount} ret" else "",
                     icon = Icons.Default.Payments,
                     iconTint = TealPrimary,
                     iconBg = MintSurface,
@@ -175,12 +219,36 @@ fun ReportsScreen(
             }
         }
 
+        // Daily Cash / UPI / Card / Credit Daybook ("Galla Closing")
+        item {
+            MedCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Daybook / Galla Closing (${range.label})", fontWeight = FontWeight.Bold, color = InkDark)
+                    Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = TealPrimary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.height(8.dp))
+                SummaryRow("Cash in Drawer (Net)", FormatUtils.formatInr(daybook.cashCollected), ProfitGreen, bold = true)
+                SummaryRow("UPI Collected", FormatUtils.formatInr(daybook.upiCollected), InfoBlue)
+                SummaryRow("Card Collected", FormatUtils.formatInr(daybook.cardCollected), TealPrimary)
+                SummaryRow("Credit / Udhaar Due", FormatUtils.formatInr(daybook.creditPending), WarnAmber)
+                if (daybook.returnsAmount > 0.0) {
+                    SummaryRow("Sale Returns (CN-)", "-${FormatUtils.formatInr(daybook.returnsAmount)}", DangerRed)
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = BorderLight)
+                SummaryRow("Total Collected (Cash+UPI+Card)", FormatUtils.formatInr(daybook.totalCollected), TealDark, bold = true)
+            }
+        }
+
         if (filteredSales.isEmpty() && filteredPurchases.isEmpty()) {
             item {
                 EmptyState(
                     icon = Icons.Default.BarChart,
                     title = "No bills in ${range.label}",
-                    subtitle = "Create a sale or scan a purchase bill to see profit and GST insights."
+                    subtitle = "Create a sale or scan a purchase bill to see profit, daybook and GST insights."
                 )
             }
         }
@@ -189,7 +257,7 @@ fun ReportsScreen(
             MedCard {
                 Text("Profit & Loss Summary", fontWeight = FontWeight.Bold, color = InkDark)
                 Spacer(Modifier.height(8.dp))
-                SummaryRow("Gross Revenue", FormatUtils.formatInr(totalSales), InkDark)
+                SummaryRow("Net Revenue", FormatUtils.formatInr(totalSales), InkDark)
                 SummaryRow("Cost of Goods Sold (COGS)", "-${FormatUtils.formatInr(totalCost)}", InkMuted)
                 SummaryRow("Discounts Given", FormatUtils.formatInr(totalDisc), WarnAmber)
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = BorderLight)
@@ -203,6 +271,16 @@ fun ReportsScreen(
                 Spacer(Modifier.height(8.dp))
                 SummaryRow("Output GST Collected (Sales)", FormatUtils.formatInr(outputGst), InfoBlue)
                 SummaryRow("Input GST Paid (Purchases)", FormatUtils.formatInr(inputGst), TealPrimary)
+                if (gstSlabs.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    gstSlabs.forEach { s ->
+                        SummaryRow(
+                            "  Slab ${FormatUtils.formatPercent(s.gstPercent)} (Taxable ${FormatUtils.formatInrCompact(s.taxableAmount)})",
+                            "GST ${FormatUtils.formatInr(s.totalGst)}",
+                            InkMuted
+                        )
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = BorderLight)
                 val netGst = outputGst - inputGst
                 SummaryRow(
@@ -211,6 +289,27 @@ fun ReportsScreen(
                     if (netGst >= 0) DangerRed else ProfitGreen,
                     bold = true
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onExportGstr1(filteredSales) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("GSTR-1 / HSN", fontSize = 11.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { showScheduleDialog = true },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Sch H (${scheduleRows.size})", fontSize = 11.sp, maxLines = 1)
+                    }
+                }
             }
         }
 

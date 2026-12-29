@@ -59,8 +59,85 @@ fun InventoryScreen(
     val pageSize = 60
     var visibleLimit by remember { mutableIntStateOf(pageSize) }
 
+    var substitutesTarget by remember { mutableStateOf<ProductWithBatches?>(null) }
+
     LaunchedEffect(search, filter) {
         visibleLimit = pageSize
+    }
+
+    substitutesTarget?.let { target ->
+        val matches = remember(target, inventory) {
+            com.medstock.pro.domain.util.PharmacyProUtils.findSubstitutes(target.product, inventory)
+        }
+        AlertDialog(
+            onDismissRequest = { substitutesTarget = null },
+            title = {
+                Column {
+                    Text("Substitutes — ${target.product.name}", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(target.product.genericName, fontSize = 11.sp, color = TealDark)
+                }
+            },
+            text = {
+                if (matches.isEmpty()) {
+                    Text("No other products with matching salt/composition found in your stock.", fontSize = 13.sp, color = InkMuted)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(matches, key = { it.pwb.product.id }) { m ->
+                            val inStock = m.pwb.totalUnits > 0
+                            Surface(
+                                color = if (inStock) MintSurface else DangerRedBg,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(m.pwb.product.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = InkDark)
+                                        Text(
+                                            "Salt: ${m.matchedSalts} (${m.matchScore}% match)",
+                                            fontSize = 10.sp,
+                                            color = TealDark
+                                        )
+                                        Text(
+                                            buildList {
+                                                if (m.mrpPerPack > 0) add("MRP ₹${"%.2f".format(m.mrpPerPack)}")
+                                                if (m.marginPercent > 0) add("Margin ${FormatUtils.formatPercent(m.marginPercent)}")
+                                                add(
+                                                    if (inStock) FormatUtils.formatPackQty(m.pwb.totalUnits, m.pwb.product.unitsPerPack, m.pwb.product.packUnit)
+                                                    else "Out of Stock"
+                                                )
+                                            }.joinToString(" • "),
+                                            fontSize = 10.5.sp,
+                                            color = if (inStock) ProfitGreen else DangerRed
+                                        )
+                                    }
+                                    if (inStock) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Button(
+                                            onClick = {
+                                                onAddToBill(m.pwb)
+                                                substitutesTarget = null
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = ProfitGreen)
+                                        ) {
+                                            Text("+ Bill", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { substitutesTarget = null }) { Text("Close") }
+            }
+        )
     }
 
     val filtered by produceState(initialValue = inventory, key1 = inventory, key2 = search, key3 = filter) {
@@ -231,7 +308,8 @@ fun InventoryScreen(
                         InventoryProductCard(
                             pwb = pwb,
                             onEdit = { onEditProduct(pwb.product.id) },
-                            onAddToBill = { onAddToBill(pwb) }
+                            onAddToBill = { onAddToBill(pwb) },
+                            onFindSubstitutes = { substitutesTarget = pwb }
                         )
                     }
                     if (filtered.size > visibleItems.size) {
@@ -254,7 +332,8 @@ fun InventoryScreen(
 private fun InventoryProductCard(
     pwb: ProductWithBatches,
     onEdit: () -> Unit,
-    onAddToBill: () -> Unit
+    onAddToBill: () -> Unit,
+    onFindSubstitutes: () -> Unit
 ) {
     val p = pwb.product
     val fefo = pwb.fefoBatch
@@ -320,7 +399,7 @@ private fun InventoryProductCard(
             if (fefo != null) {
                 val effCost = fefo.purchaseRatePerPack * (1.0 + fefo.gstPercent / 100.0)
                 val marginPct = if (fefo.mrpPerPack > 0) ((fefo.mrpPerPack - effCost) / fefo.mrpPerPack) * 100.0 else 0.0
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         "PTR ₹${"%.2f".format(fefo.purchaseRatePerPack)} • MRP ₹${"%.2f".format(fefo.mrpPerPack)}",
                         fontSize = 12.sp,
@@ -334,22 +413,35 @@ private fun InventoryProductCard(
                     )
                 }
             } else {
-                Text("No active stock batch", fontSize = 12.sp, color = DangerRed)
+                Text("No active stock batch", fontSize = 12.sp, color = DangerRed, modifier = Modifier.weight(1f))
             }
 
-            if (pwb.totalUnits > 0) {
-                FilledTonalButton(
-                    onClick = onAddToBill,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MintSurface,
-                        contentColor = TealDark
-                    )
-                ) {
-                    Icon(Icons.Default.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Bill", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (p.genericName.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onFindSubstitutes,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.Default.SwapHoriz, contentDescription = "Find Substitutes", modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Alt", fontSize = 11.sp)
+                    }
+                }
+                if (pwb.totalUnits > 0) {
+                    FilledTonalButton(
+                        onClick = onAddToBill,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MintSurface,
+                            contentColor = TealDark
+                        )
+                    ) {
+                        Icon(Icons.Default.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Bill", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
