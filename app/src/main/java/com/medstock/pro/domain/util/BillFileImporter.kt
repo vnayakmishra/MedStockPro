@@ -55,7 +55,8 @@ object BillFileImporter {
     suspend fun importFromUri(
         context: Context,
         uri: Uri,
-        existingProducts: List<Pair<Long, String>> = emptyList()
+        existingProducts: List<Pair<Long, String>> = emptyList(),
+        geminiApiKey: String = ""
     ): Result<ScannedBillDraft> = withContext(Dispatchers.IO) {
         runCatching {
             val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
@@ -112,9 +113,24 @@ object BillFileImporter {
                     }
                 }
                 isImage -> {
-                    val text = ImageOcrHelper.recognizeTextFromUri(context, uri).getOrThrow()
-                    if (text.isBlank()) error("No readable text found in image.")
-                    BillOcrParser.parse(text, existingProducts)
+                    val aiDraft = if (geminiApiKey.trim().length >= 15) {
+                        GeminiBillAiHelper.parseBillImage(context, uri, geminiApiKey, existingProducts)
+                    } else null
+                    if (aiDraft != null && aiDraft.items.isNotEmpty()) {
+                        aiDraft
+                    } else {
+                        val layout = ImageOcrHelper.recognizeBillLayoutFromUri(context, uri).getOrThrow()
+                        if (layout.rowText.isBlank() && layout.tokens.isEmpty()) {
+                            error("No readable text found in image.")
+                        }
+                        BillOcrParser.parseFromLayout(
+                            tokens = layout.tokens,
+                            rowText = layout.rowText,
+                            elementTokens = layout.elementTokens,
+                            existingProductNames = existingProducts,
+                            skewSlope = layout.skewSlope
+                        )
+                    }
                 }
                 isZipXlsx -> {
                     val rows = parseXlsxBytes(bytes)

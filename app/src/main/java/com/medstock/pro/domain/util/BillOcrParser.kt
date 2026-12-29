@@ -61,7 +61,7 @@ object BillOcrParser {
     private val decimalRegex = Regex("""\b\d{1,6}(?:\.\d{1,2})\b""")
     private val gstRateRegex = Regex("""\b(0|5|12|18|28)\s*%""")
     private val batchCandidateRegex = Regex("""\b([A-Z0-9]{4,14})\b""")
-    private val packTokenRegex = Regex("""^(?:\d+\*\d+\s*(?:CAP|TAB|GM|G|ML|S|PCS|NOS)?\.?|\d+\s*(?:S|TAB|TABS|CAP|CAPS|GM|G|ML|PCS|NOS)\.?)$""", RegexOption.IGNORE_CASE)
+    private val packTokenRegex = Regex("""^(?:\d+[*xX×]\d+\s*(?:CAP|TAB|GM|G|ML|S|PCS|NOS)?\.?|\d+\s*(?:S|TAB|TABS|CAP|CAPS|GM|G|ML|PCS|NOS)\.?)$""", RegexOption.IGNORE_CASE)
     private val forSupplierRegex = Regex("""(?i)\bfor\s+([A-Z][A-Z0-9 &.,()\-]{4,55}(?:PVT\.?\s*LTD\.?|PRIVATE\s+LIMITED|LIMITED|LTD\.?|DISTRIBUTORS?|AGENC(?:Y|IES)|PHARMA(?:CEUTICALS)?|ENTERPRISES?|MEDICALS?|TRADERS?))""")
 
     private val companySuffixWords = listOf(
@@ -74,8 +74,8 @@ object BillOcrParser {
         "gst 5", "gst 12", "gst 18", "gst 28", "class |", "class total", "rs.", "rupees",
         "msg:", "invoice copy downloaded", "grand total", "total items", "total qty",
         "sgst payable", "cgst payable", "igst payable", "cr/dr note", "authorised signatory",
-        "dist amt", "use liveorder", "terms &", "bank details", "ifsc", "net payable",
-        "sub total", "tax summary", "gst summary", "thank you"
+        "dist amt", "use liveorder", "terms &", "bank details", "bank detail", "ifsc",
+        "net payable", "sub total", "tax summary", "gst summary", "thank you"
     )
 
     private val headerSkipKeywords = listOf(
@@ -92,6 +92,10 @@ object BillOcrParser {
     private fun repairBillOcrLine(raw: String): String {
         return raw
             .replace(Regex("""\s+"""), " ")
+            // Split glued Batch + single-digit-month Expiry after a letter (e.g. "KVB0126109AS9/28" -> "KVB0126109AS 9/28")
+            .replace(Regex("""(?<=[A-Z0-9]{3,14}[A-Z])(?=(?:0?[1-9]|1[0-2])/(?:2[4-9]|3[0-5])\b)"""), " ")
+            // Split glued Batch + two-digit-month Expiry (e.g. "ABC1209/28" or "S2596803K10/27")
+            .replace(Regex("""(?<=[A-Z][A-Z0-9]{4,12})(?=(?:0[1-9]|1[0-2])/(?:2[4-9]|3[0-5])\b)"""), " ")
             // Fix O/o misread as 0 inside HSN codes like "3OO4" or "33O490"
             .replace(Regex("""\b([329][0-9O]{3,7})\b""")) { m ->
                 val v = m.value
@@ -121,34 +125,63 @@ object BillOcrParser {
         val invoiceDateMillis = extractInvoiceDate(lines) ?: System.currentTimeMillis()
 
         val headerIdx = findTableHeaderIndex(lines)
-        val tableLines = if (headerIdx >= 0) {
+        val rawTableLines = if (headerIdx >= 0) {
             lines.subList(headerIdx + 1, lines.size)
         } else {
             lines
         }
 
-        val parsedItems = mutableListOf<ScannedBillLine>()
-        var nextId = 1
-        val isMrpBeforeRate = headerIdx >= 0 && detectMrpBeforeRate(lines[headerIdx])
-        val hasSplitGstCols = headerIdx >= 0 && detectSplitGstColumns(lines[headerIdx])
-
-        var idx = 0
-        while (idx < tableLines.size) {
-            val rawLine = tableLines[idx]
+        // Isolate table body up to footer stop keywords (open-source region-isolation pattern)
+        val tableBodyLines = mutableListOf<String>()
+        for (rawLine in rawTableLines) {
             val lower = rawLine.lowercase(Locale.US)
-
             if (headerIdx >= 0 && footerStopKeywords.any { lower.startsWith(it) || lower.contains("grand total") || lower.contains("sgst payable") || lower.contains("gst 5.00%") || lower.contains("gst 12.00%") || lower.contains("gst 18.00%") }) {
                 break
             }
             if (lower.startsWith("si ") || lower.startsWith("sr ") || lower.startsWith("si |") || lower.startsWith("product name") || lower.startsWith("qty |")) {
-                idx++
                 continue
             }
             if (headerSkipKeywords.any { lower.startsWith(it) }) {
-                idx++
                 continue
             }
+            tableBodyLines.add(rawLine)
+        }
 
+        val isMrpBeforeRate = headerIdx >= 0 && detectMrpBeforeRate(lines[headerIdx])
+        val hasSplitGstCols = headerIdx >= 0 && detectSplitGstColumns(lines[headerIdx])
+
+        val directParsed = parseTableLines(tableBodyLines, isMrpBeforeRate, hasSplitGstCols, existingProductNames)
+        val finalItems = if (directParsed.size < 2 && headerIdx >= 0) {
+            val stitched = stitchSplitTableRows(tableBodyLines)
+            val stitchedParsed = if (stitched.size != tableBodyLines.size) {
+                parseTableLines(stitched, isMrpBeforeRate, hasSplitGstCols, existingProductNames)
+            } else emptyList()
+            if (stitchedParsed.size > directParsed.size) stitchedParsed else directParsed
+        } else {
+            directParsed
+        }
+
+        return ScannedBillDraft(
+            invoiceNumber = invoiceNumber.ifBlank { "PUR-${System.currentTimeMillis() % 100000}" },
+            supplierName = supplierName,
+            supplierGstin = gstin,
+            invoiceDateMillis = invoiceDateMillis,
+            items = finalItems,
+            rawText = rawText
+        )
+    }
+
+    private fun parseTableLines(
+        tableLines: List<String>,
+        isMrpBeforeRate: Boolean,
+        hasSplitGstCols: Boolean,
+        existingProductNames: List<Pair<Long, String>>
+    ): List<ScannedBillLine> {
+        val parsedItems = mutableListOf<ScannedBillLine>()
+        var nextId = 1
+        var idx = 0
+        while (idx < tableLines.size) {
+            val rawLine = tableLines[idx]
             if (isTableItemLine(rawLine)) {
                 val item = parseItemLine(
                     line = rawLine,
@@ -189,15 +222,60 @@ object BillOcrParser {
             }
             idx++
         }
+        return parsedItems
+    }
 
-        return ScannedBillDraft(
-            invoiceNumber = invoiceNumber.ifBlank { "PUR-${System.currentTimeMillis() % 100000}" },
-            supplierName = supplierName,
-            supplierGstin = gstin,
-            invoiceDateMillis = invoiceDateMillis,
-            items = parsedItems,
-            rawText = rawText
-        )
+    /**
+     * Repairs creased/tilted wide GST bills where ML Kit splits left columns
+     * ("1. 10 1*20 AVIL 50") and right columns ("6P1566A 5/29 30049099 1208.00 ...")
+     * into separate lines (either interleaved or in two separate vertical blocks).
+     */
+    private fun stitchSplitTableRows(lines: List<String>): List<String> {
+        fun isRightOnly(s: String): Boolean {
+            val l = s.lowercase(Locale.US)
+            if (l.contains("total") || l.contains("gst 5") || l.contains("gst 12")) return false
+            val hasExp = anyExpiryRegex.containsMatchIn(s)
+            val decs = decimalRegex.findAll(s).count()
+            val flat = s.replace("|", " ").trim()
+            val tokens = flat.split(Regex("""\s+""")).filter { it.isNotBlank() }
+            val alphaWords = tokens.count { tok -> tok.length >= 3 && tok.all(Char::isLetter) }
+            return (hasExp || decs >= 2) && alphaWords == 0
+        }
+
+        fun isLeftOnly(s: String): Boolean {
+            val l = s.lowercase(Locale.US)
+            if (footerStopKeywords.any { l.startsWith(it) } || headerSkipKeywords.any { l.startsWith(it) }) return false
+            val hasExp = anyExpiryRegex.containsMatchIn(s)
+            val decs = decimalRegex.findAll(s).count()
+            val alphaCount = s.count(Char::isLetter)
+            return !hasExp && decs <= 1 && alphaCount >= 3
+        }
+
+        // Case 1: contiguous left-only block followed by right-only block (very common on creased 13-col bills)
+        val leftLines = lines.filter { isLeftOnly(it) }
+        val rightLines = lines.filter { isRightOnly(it) }
+        if (leftLines.size >= 2 && rightLines.size >= 2 && kotlin.math.abs(leftLines.size - rightLines.size) <= 2) {
+            val pairCount = minOf(leftLines.size, rightLines.size)
+            val zipped = mutableListOf<String>()
+            for (i in 0 until pairCount) {
+                zipped.add("${leftLines[i]} | ${rightLines[i]}")
+            }
+            return zipped
+        }
+
+        // Case 2: interleaved adjacent pairs (left row immediately followed by right row)
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < lines.size) {
+            if (i + 1 < lines.size && isLeftOnly(lines[i]) && isRightOnly(lines[i + 1])) {
+                out.add("${lines[i]} | ${lines[i + 1]}")
+                i += 2
+            } else {
+                out.add(lines[i])
+                i++
+            }
+        }
+        return out
     }
 
     private fun extractSupplierName(lines: List<String>): String {
@@ -293,29 +371,42 @@ object BillOcrParser {
         SimpleDateFormat("dd MMM yyyy", Locale.US).apply { isLenient = false }
     }
 
+    private fun parseDateInSubstring(text: String): Long? {
+        isoDateRegex.find(text)?.let { m ->
+            return runCatching { isoDateParser.get()!!.parse(m.value)?.time }.getOrNull()
+        }
+        dmyDateRegex.find(text)?.let { m ->
+            val raw = m.value.replace("-", "/").replace(".", "/")
+            val parts = raw.split("/")
+            if (parts.size == 3) {
+                val dd = parts[0].padStart(2, '0')
+                val mm = parts[1].padStart(2, '0')
+                val yyyy = if (parts[2].length == 2) "20${parts[2]}" else parts[2]
+                return runCatching { dmyDateParser.get()!!.parse("$dd/$mm/$yyyy")?.time }.getOrNull()
+            }
+        }
+        dMmmYRegex.find(text)?.let { m ->
+            val dd = m.groupValues[1].padStart(2, '0')
+            val mmm = m.groupValues[2].take(3)
+            val yyyy = if (m.groupValues[3].length == 2) "20${m.groupValues[3]}" else m.groupValues[3]
+            return runCatching { dMmmYParser.get()!!.parse("$dd $mmm $yyyy")?.time }.getOrNull()
+        }
+        return null
+    }
+
     private fun extractInvoiceDate(lines: List<String>): Long? {
-        for (line in lines.take(22)) {
-            val lower = line.lowercase(Locale.US)
-            if (lower.contains("invoice date") || lower.contains("inv date") || lower.contains("bill date") || lower.contains("order date") || lower.startsWith("date")) {
-                isoDateRegex.find(line)?.let { m ->
-                    return runCatching { isoDateParser.get()!!.parse(m.value)?.time }.getOrNull()
-                }
-                dmyDateRegex.find(line)?.let { m ->
-                    val raw = m.value.replace("-", "/").replace(".", "/")
-                    val parts = raw.split("/")
-                    if (parts.size == 3) {
-                        val dd = parts[0].padStart(2, '0')
-                        val mm = parts[1].padStart(2, '0')
-                        val yyyy = if (parts[2].length == 2) "20${parts[2]}" else parts[2]
-                        return runCatching { dmyDateParser.get()!!.parse("$dd/$mm/$yyyy")?.time }.getOrNull()
-                    }
-                }
-                dMmmYRegex.find(line)?.let { m ->
-                    val dd = m.groupValues[1].padStart(2, '0')
-                    val mmm = m.groupValues[2].take(3)
-                    val yyyy = if (m.groupValues[3].length == 2) "20${m.groupValues[3]}" else m.groupValues[3]
-                    return runCatching { dMmmYParser.get()!!.parse("$dd $mmm $yyyy")?.time }.getOrNull()
-                }
+        val explicitLabel = Regex("""(?i)(?:invoice\s*date|inv\.?\s*date|bill\s*date|order\s*date)""")
+        val inlineDateLabel = Regex("""(?i)(?<!due\s)\bdate\s*[:\-]""")
+        val headerLines = lines.take(24)
+
+        for (line in headerLines) {
+            explicitLabel.find(line)?.let { m ->
+                parseDateInSubstring(line.substring(m.range.first))?.let { return it }
+            }
+        }
+        for (line in headerLines) {
+            inlineDateLabel.find(line)?.let { m ->
+                parseDateInSubstring(line.substring(m.range.first))?.let { return it }
             }
         }
         return null
@@ -398,6 +489,10 @@ object BillOcrParser {
             qty = leadingInts[1]!!
             freeQty = leadingInts[2]!!
             startNameIdx = 3
+        } else if (!hasQtyPlusFree && leadingInts.size >= 2 && leadingInts[0] != null && leadingInts[0]!! in 1..999 && leadingInts[1] != null && leadingInts[1]!! in 1..2000) {
+            // Standard Indian pharma format: "Sn. | Qty | Pack | Product ..." or "Sn. | Qty | Product ..." (e.g. Get Well Medicals)
+            qty = leadingInts[1]!!
+            startNameIdx = 2
         } else if (leadingInts.isNotEmpty() && leadingInts[0] != null && leadingInts[0]!! in 1..999) {
             startNameIdx = 1
         }
@@ -421,7 +516,8 @@ object BillOcrParser {
         val packIdx = findPackTokenIndex(middleTokens)
         val productTokens = if (packIdx >= 0 && packIdx < middleTokens.size - 1) {
             val skipCount = if (middleTokens[packIdx].matches(Regex("""\d+""")) && packIdx + 1 < middleTokens.size) 2 else 1
-            middleTokens.subList((packIdx + skipCount).coerceAtMost(middleTokens.size), middleTokens.size)
+            val afterPack = (packIdx + skipCount).coerceAtMost(middleTokens.size)
+            if (afterPack < middleTokens.size) middleTokens.subList(afterPack, middleTokens.size) else middleTokens
         } else {
             middleTokens
         }
@@ -461,12 +557,13 @@ object BillOcrParser {
             else -> 0.0 to 0.0
         }
 
-        // Discount % (3rd decimal in LiveOrder format when >= 5 decimals exist)
+        // Discount % (3rd decimal in LiveOrder/GetWell/Marg format when >= 5 decimals exist)
         val discPct = if (hasSplitGstCols && allDecimals.size >= 5 && allDecimals[2] in 0.0..50.0) {
             allDecimals[2]
         } else 0.0
 
-        // GST % — handle explicit "12%", OR SGST+CGST columns (e.g. 2.50 + 2.50 = 5%), OR IGST
+        // GST % — handle explicit "12%", 7+ decimal (SGST% SGST_AMT CGST% CGST_AMT),
+        // AND 6-decimal format ([MRP, Rate, Dis, SGST%, CGST%, Amount] like Get Well Medicals!)
         val explicitGst = gstRateRegex.find(flat)?.groupValues?.get(1)?.toDoubleOrNull()
         val gstPercent = when {
             explicitGst != null -> explicitGst
@@ -477,12 +574,21 @@ object BillOcrParser {
                 val sum = FormatUtils.round2(sgstRate + cgstRate + igstRate)
                 if (sum in listOf(0.0, 5.0, 12.0, 18.0, 28.0)) sum else if (isCosmeticHsn) 18.0 else 12.0
             }
+            hasSplitGstCols && allDecimals.size == 6 -> {
+                val sum = FormatUtils.round2(allDecimals[3] + allDecimals[4])
+                if (sum in listOf(0.0, 5.0, 12.0, 18.0, 28.0)) sum else if (isCosmeticHsn) 18.0 else 12.0
+            }
+            allDecimals.size == 6 && abs(allDecimals[3] - allDecimals[4]) <= 0.01 -> {
+                val sum = FormatUtils.round2(allDecimals[3] + allDecimals[4])
+                if (sum in listOf(0.0, 5.0, 12.0, 18.0, 28.0)) sum else if (isCosmeticHsn) 18.0 else 12.0
+            }
             isCosmeticHsn -> 18.0
             else -> 12.0
         }
 
-        // Fallback qty/free extraction with Amount = Qty × PTR cross-check!
-        if (!hasQtyPlusFree && startNameIdx < 3) {
+        // Cross-check Qty against Amount = Qty × PTR (handles OCR-missed Qty column cleanly!)
+        val amountCandidate = allDecimals.lastOrNull()?.takeIf { allDecimals.size >= 3 && it > ptr }
+        if (!hasQtyPlusFree && startNameIdx < 2) {
             val cleanedInts = Regex("""\b\d{1,4}\b""").findAll(afterWithoutHsn)
                 .filterNot { m ->
                     val afterChar = afterWithoutHsn.getOrNull(m.range.last + 1)
@@ -495,7 +601,6 @@ object BillOcrParser {
                 .filter { it in 1..2000 && it.toString() != hsn }
                 .toList()
 
-            val amountCandidate = allDecimals.lastOrNull()?.takeIf { allDecimals.size >= 3 && it > ptr }
             val crossCheckedQty = if (amountCandidate != null && ptr > 0) {
                 cleanedInts.firstOrNull { candidateQty ->
                     val expected = candidateQty * ptr
@@ -510,6 +615,12 @@ object BillOcrParser {
                 if (cleanedInts.size >= 2 && cleanedInts[1] in 1..20 && cleanedInts[1] < qty && qty >= 5) {
                     freeQty = cleanedInts[1]
                 }
+            }
+        } else if (amountCandidate != null && ptr > 0 && abs(qty * ptr - amountCandidate) / amountCandidate.coerceAtLeast(1.0) > 0.20) {
+            // If leading qty looks wrong against Amount, double-check implied Qty from Amount / PTR
+            val implied = Math.round(amountCandidate / ptr).toInt()
+            if (implied in 1..500 && abs(implied * ptr - amountCandidate) / amountCandidate.coerceAtLeast(1.0) <= 0.10) {
+                qty = implied
             }
         }
 
@@ -587,5 +698,281 @@ object BillOcrParser {
             }
         }
         return if (bestScore >= 0.45) bestId else null
+    }
+
+    // ---- Open-Source-Inspired 2D Header X-Coordinate Column Extraction Engine ----
+    // (Pattern from gautam132002/Invoice-OCR, AlanAAG/invoice-extraction-mcp & invoice2data)
+
+    private enum class BillColumnKind {
+        SN, QTY, FREE, PACK, PRODUCT, BATCH, EXP, HSN, MRP, RATE, DIS, SGST, CGST, IGST, AMOUNT
+    }
+
+    private data class ColumnBand(
+        val kind: BillColumnKind,
+        val centerX: Float,
+        val xStart: Float,
+        val xEnd: Float
+    )
+
+    data class BillLineAudit(
+        val lineId: Int,
+        val warnings: List<String>
+    )
+
+    /**
+     * Hybrid cascading parser:
+     * 1. Strategy A: Header X-coordinate column alignment using 2D OCR bounding boxes (elementTokens/tokens).
+     * 2. Strategy B: Deskewed row-text + split-row stitching parser (`parse(rowText)`).
+     * Picks whichever draft produces MORE valid priced items, expiries & supplier metadata!
+     */
+    fun parseFromLayout(
+        tokens: List<OcrToken>,
+        rowText: String,
+        elementTokens: List<OcrToken> = emptyList(),
+        existingProductNames: List<Pair<Long, String>> = emptyList(),
+        skewSlope: Float = 0f
+    ): ScannedBillDraft {
+        val textDraft = parse(rowText, existingProductNames)
+        val boxSource = if (elementTokens.size >= 8) elementTokens else tokens
+        val colDraft = if (boxSource.size >= 8) {
+            runCatching {
+                parseByColumnCoordinates(boxSource, rowText, textDraft, existingProductNames, skewSlope)
+            }.getOrNull()
+        } else null
+
+        if (colDraft == null || colDraft.items.isEmpty()) return textDraft
+        return if (draftQualityScore(colDraft) >= draftQualityScore(textDraft)) colDraft else textDraft
+    }
+
+    private fun draftQualityScore(draft: ScannedBillDraft): Int {
+        val n = draft.items.size
+        val priced = draft.items.count { it.mrpPerPack > 0.0 && it.ptrPerPack > 0.0 }
+        val exp = draft.items.count { it.expiryLabel.isNotBlank() }
+        val validBatch = draft.items.count { it.batchNumber.isNotBlank() && !it.batchNumber.matches(Regex("""B10\d""")) }
+        val cleanNames = draft.items.count { it.productName.count(Char::isLetter) >= 3 && !it.productName.contains("3004") }
+        val supplier = if (draft.supplierName.isNotBlank()) 35 else 0
+        return (n * 100) + (priced * 55) + (exp * 35) + (validBatch * 25) + (cleanNames * 20) + supplier
+    }
+
+    private fun classifyHeaderToken(raw: String): BillColumnKind? {
+        val norm = raw.lowercase(Locale.US).replace(Regex("""[^a-z0-9+]"""), "")
+        return when {
+            norm in setOf("sn", "sno", "sr", "srno", "sl", "slno", "si") -> BillColumnKind.SN
+            norm.startsWith("qty") || norm.startsWith("qnty") || norm == "oty" || norm.startsWith("oty+") -> BillColumnKind.QTY
+            norm == "free" || norm == "fr" || norm == "sch" || norm == "scheme" -> BillColumnKind.FREE
+            norm == "pack" || norm == "pkg" || norm == "packing" -> BillColumnKind.PACK
+            norm in setOf("product", "item", "description", "particulars", "medicine", "name") || norm.startsWith("productname") -> BillColumnKind.PRODUCT
+            norm.startsWith("batch") || norm == "bno" -> BillColumnKind.BATCH
+            norm == "exp" || norm == "expiry" || norm == "expdt" -> BillColumnKind.EXP
+            norm == "hsn" || norm == "hsncode" || norm == "sac" -> BillColumnKind.HSN
+            norm == "mrp" || norm == "mrtp" -> BillColumnKind.MRP
+            norm == "rate" || norm == "ptr" || norm == "prate" || norm == "netrate" -> BillColumnKind.RATE
+            norm in setOf("dis", "disc", "discount", "cd") -> BillColumnKind.DIS
+            norm.startsWith("sgst") -> BillColumnKind.SGST
+            norm.startsWith("cgst") -> BillColumnKind.CGST
+            norm.startsWith("igst") -> BillColumnKind.IGST
+            norm in setOf("amount", "amt", "total", "value", "netamt") -> BillColumnKind.AMOUNT
+            else -> null
+        }
+    }
+
+    private fun groupTokensIntoDeskewedRows(tokens: List<OcrToken>, skewSlope: Float): List<List<OcrToken>> {
+        if (tokens.isEmpty()) return emptyList()
+        val deskewY: (OcrToken) -> Float = { t -> t.centerY - t.centerX * skewSlope }
+        val sorted = tokens.sortedBy(deskewY)
+        val heights = sorted.map { it.height }.sorted()
+        val medianHeight = heights[heights.size / 2].toFloat().coerceAtLeast(8f)
+        val yTol = (medianHeight * 0.70f).coerceAtLeast(6f)
+
+        val rows = mutableListOf<MutableList<OcrToken>>()
+        for (tok in sorted) {
+            val ty = deskewY(tok)
+            val target = rows.lastOrNull { r ->
+                val avgY = r.map(deskewY).average().toFloat()
+                kotlin.math.abs(ty - avgY) <= yTol
+            }
+            if (target != null) target.add(tok) else rows.add(mutableListOf(tok))
+        }
+        return rows.map { it.sortedBy { t -> t.left } }
+    }
+
+    private fun parseByColumnCoordinates(
+        tokens: List<OcrToken>,
+        rawText: String,
+        metaSource: ScannedBillDraft,
+        existingProductNames: List<Pair<Long, String>>,
+        skewSlope: Float
+    ): ScannedBillDraft? {
+        val rows = groupTokensIntoDeskewedRows(tokens, skewSlope)
+        if (rows.size < 3) return null
+
+        // Locate the header row with the most recognized invoice column labels (need >= 4)
+        var headerRowIdx = -1
+        var bestCols = emptyList<Pair<BillColumnKind, OcrToken>>()
+        for (i in rows.indices) {
+            val matched = mutableListOf<Pair<BillColumnKind, OcrToken>>()
+            val seen = mutableSetOf<BillColumnKind>()
+            for (tok in rows[i]) {
+                val kind = classifyHeaderToken(tok.text) ?: continue
+                if (kind !in seen) {
+                    matched.add(kind to tok)
+                    seen.add(kind)
+                }
+            }
+            if (matched.size > bestCols.size) {
+                bestCols = matched
+                headerRowIdx = i
+            }
+        }
+        if (headerRowIdx < 0 || bestCols.size < 4) return null
+        val kinds = bestCols.map { it.first }.toSet()
+        if (BillColumnKind.PRODUCT !in kinds && BillColumnKind.BATCH !in kinds) return null
+        if (BillColumnKind.MRP !in kinds && BillColumnKind.RATE !in kinds && BillColumnKind.AMOUNT !in kinds) return null
+
+        // Build non-overlapping X bands using midpoints between sorted header column centers
+        val sortedHeaders = bestCols.sortedBy { it.second.centerX }
+        val bands = sortedHeaders.mapIndexed { idx, (kind, tok) ->
+            val xStart = if (idx == 0) Float.NEGATIVE_INFINITY else (sortedHeaders[idx - 1].second.centerX + tok.centerX) / 2f
+            val xEnd = if (idx == sortedHeaders.lastIndex) Float.POSITIVE_INFINITY else (tok.centerX + sortedHeaders[idx + 1].second.centerX) / 2f
+            ColumnBand(kind, tok.centerX, xStart, xEnd)
+        }
+
+        val items = mutableListOf<ScannedBillLine>()
+        var nextId = 1
+        val hasSplitGst = BillColumnKind.SGST in kinds && BillColumnKind.CGST in kinds
+
+        for (rIdx in (headerRowIdx + 1) until rows.size) {
+            val rowTokens = rows[rIdx]
+            val joined = rowTokens.joinToString(" ") { it.text }
+            val lower = joined.lowercase(Locale.US)
+            if (footerStopKeywords.any { lower.startsWith(it) || lower.contains("grand total") || lower.contains("sgst payable") || lower.contains("class total") || lower.contains("gst 5.00") || lower.contains("gst 12.00") || lower.contains("gst 18.00") }) {
+                break
+            }
+            if (lower.startsWith("class ") || lower.contains("sub total") || lower.contains("total gst")) break
+
+            // Assign each token into the exact column band containing its horizontal center
+            val cells = mutableMapOf<BillColumnKind, MutableList<String>>()
+            for (tok in rowTokens) {
+                val band = bands.firstOrNull { tok.centerX >= it.xStart && tok.centerX < it.xEnd } ?: continue
+                cells.getOrPut(band.kind) { mutableListOf() }.add(tok.text)
+            }
+
+            val rawProd = cells[BillColumnKind.PRODUCT]?.joinToString(" ").orEmpty().trim()
+            val rawBatchCell = repairBillOcrLine(cells[BillColumnKind.BATCH]?.joinToString(" ").orEmpty())
+            val rawExpCell = repairBillOcrLine(cells[BillColumnKind.EXP]?.joinToString(" ").orEmpty())
+            val rawQtyCell = cells[BillColumnKind.QTY]?.joinToString(" ").orEmpty()
+            val rawFreeCell = cells[BillColumnKind.FREE]?.joinToString(" ").orEmpty()
+            val rawHsnCell = repairBillOcrLine(cells[BillColumnKind.HSN]?.joinToString(" ").orEmpty())
+
+            // Handle glued "KVB0126109AS 9/28" inside Batch or Exp cell
+            val combinedBatchExp = "$rawBatchCell $rawExpCell".trim()
+            val expMatch = anyExpiryRegex.find(combinedBatchExp) ?: anyExpiryRegex.find(repairBillOcrLine(joined))
+            val expiryLabel = expMatch?.let { parseAnyExpiry(it.value).orEmpty() }.orEmpty()
+
+            val batchCandidate = combinedBatchExp.let { text ->
+                if (expMatch != null && text.contains(expMatch.value)) text.replace(expMatch.value, " ").trim() else text
+            }.split(Regex("""\s+""")).firstOrNull { tok ->
+                tok.length in 3..16 && tok.any(Char::isDigit) && !decimalRegex.matches(tok)
+            }.orEmpty().uppercase(Locale.US)
+
+            val mrp = cells[BillColumnKind.MRP]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val rate = cells[BillColumnKind.RATE]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val dis = cells[BillColumnKind.DIS]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val sgst = cells[BillColumnKind.SGST]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val cgst = cells[BillColumnKind.CGST]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val igst = cells[BillColumnKind.IGST]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+            val amount = cells[BillColumnKind.AMOUNT]?.joinToString(" ")?.let { firstNumber(it) } ?: 0.0
+
+            val hsn = hsnRegex.find(rawHsnCell)?.value
+                ?: hsnRegex.find(joined)?.value
+                ?: "3004"
+            val isCosmeticHsn = hsn.startsWith("33") || hsn.startsWith("34")
+
+            // Skip empty/noise/subtotal rows
+            val cleanName = rawProd.replace(Regex("""\s+"""), " ").trim(' ', '-', ',', '|', '.')
+            if (cleanName.length < 2 || cleanName.count(Char::isLetter) < 2) continue
+            if (mrp <= 0.0 && rate <= 0.0 && amount <= 0.0 && expiryLabel.isBlank()) continue
+
+            var qty = 1
+            var freeQty = 0
+            qtyPlusFreeRegex.find(rawQtyCell)?.let { m ->
+                qty = m.groupValues[1].toIntOrNull()?.coerceIn(1, 2000) ?: 1
+                freeQty = m.groupValues[2].toIntOrNull()?.coerceIn(0, 200) ?: 0
+            } ?: run {
+                val qMatch = Regex("""\b(\d{1,4})\b""").find(rawQtyCell)
+                if (qMatch != null) qty = qMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 2000) ?: 1
+                val fMatch = Regex("""\b(\d{1,3})\b""").find(rawFreeCell)
+                if (fMatch != null) freeQty = fMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 200) ?: 0
+            }
+
+            // Arithmetic sanity check: if Qty × Rate disagrees with Amount, trust clean integer Amount / Rate
+            if (amount > 0 && rate > 0 && abs(qty * rate - amount) / amount.coerceAtLeast(1.0) > 0.20) {
+                val implied = Math.round(amount / rate).toInt()
+                if (implied in 1..500 && abs(implied * rate - amount) / amount.coerceAtLeast(1.0) <= 0.10) {
+                    qty = implied
+                }
+            }
+
+            val finalPtr = when {
+                rate > 0 -> rate
+                amount > 0 && qty > 0 -> FormatUtils.round2(amount / qty)
+                else -> 0.0
+            }
+            val finalMrp = if (mrp > 0) mrp else if (finalPtr > 0) FormatUtils.round2(finalPtr * 1.25) else 0.0
+
+            val taxSum = FormatUtils.round2(sgst + cgst + igst)
+            val gstPercent = when {
+                hasSplitGst && taxSum in listOf(0.0, 5.0, 12.0, 18.0, 28.0) -> taxSum
+                igst in listOf(5.0, 12.0, 18.0, 28.0) -> igst
+                taxSum in listOf(5.0, 12.0, 18.0, 28.0) -> taxSum
+                isCosmeticHsn -> 18.0
+                else -> 12.0
+            }
+
+            items.add(
+                ScannedBillLine(
+                    id = nextId,
+                    productName = cleanName,
+                    hsnCode = hsn,
+                    batchNumber = batchCandidate.ifBlank { "B${100 + nextId}" },
+                    expiryLabel = expiryLabel,
+                    qtyPacks = qty,
+                    freePacks = freeQty,
+                    ptrPerPack = finalPtr,
+                    mrpPerPack = finalMrp,
+                    discountPercent = dis.takeIf { it in 0.0..50.0 } ?: 0.0,
+                    gstPercent = gstPercent,
+                    matchedProductId = fuzzyMatchProduct(cleanName, existingProductNames)
+                )
+            )
+            nextId++
+        }
+
+        if (items.isEmpty()) return null
+        return metaSource.copy(items = items, rawText = rawText)
+    }
+
+    private fun firstNumber(text: String): Double? {
+        val repaired = text.replace(Regex("""(?<=\d),(?=\d{2}\b)"""), ".")
+        return decimalRegex.find(repaired)?.value?.toDoubleOrNull()
+            ?: Regex("""\b\d{1,6}\b""").find(repaired)?.value?.toDoubleOrNull()
+    }
+
+    /**
+     * Built-in AI-style arithmetic & sanity auditor: flags suspicious rows BEFORE saving to stock
+     * (missing expiry, zero rate/MRP, MRP < Rate, unusually high discount, placeholder batch).
+     */
+    fun auditBillItems(items: List<ScannedBillLine>): List<BillLineAudit> {
+        return items.mapNotNull { line ->
+            val w = mutableListOf<String>()
+            if (line.productName.length < 3) w.add("Verify product name")
+            if (line.expiryLabel.isBlank()) w.add("Missing expiry")
+            if (line.batchNumber.isBlank() || line.batchNumber.matches(Regex("""B10\d"""))) w.add("Verify batch")
+            if (line.ptrPerPack <= 0.0) w.add("Rate missing")
+            if (line.mrpPerPack <= 0.0) w.add("MRP missing")
+            if (line.mrpPerPack > 0.0 && line.ptrPerPack > line.mrpPerPack) w.add("Rate > MRP")
+            if (line.discountPercent > 35.0) w.add("High discount (${line.discountPercent}%)")
+            if (w.isEmpty()) null else BillLineAudit(line.id, w)
+        }
     }
 }

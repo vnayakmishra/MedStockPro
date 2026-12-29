@@ -38,15 +38,18 @@ data class OcrToken(
 data class OcrLayoutResult(
     val tokens: List<OcrToken>,
     val rowText: String,
-    val rawText: String
+    val rawText: String,
+    val elementTokens: List<OcrToken> = emptyList(),
+    val skewSlope: Float = 0f
 )
 
 /**
- * High-accuracy on-device OCR helper (100% free Play Services ML Kit):
+ * High-accuracy on-device OCR helper (100% free bundled ML Kit):
  * - Higher-resolution decoding (up to 2600px) for tiny batch codes & wide GST invoices
  * - Native ColorMatrix grayscale + contrast enhancement pass for faded bills & glossy packs
- * - Automatic 90°/270° rotated fallback when orientation metadata is missing or text is vertical
- * - Geometric row reconstruction preventing multi-column table scrambling
+ * - Automatic 90°/180°/270° rotated fallback scored by parsed bill items (never raw char count)
+ * - Tilt/skew angle estimation from cornerPoints so wide 13-col bills stay aligned row-by-row
+ * - Word-level element bounding boxes for X-coordinate column mapping in BillOcrParser
  */
 object ImageOcrHelper {
 
@@ -73,29 +76,89 @@ object ImageOcrHelper {
         return out
     }
 
+    /** Extracts word/cell-level bounding boxes so BillOcrParser can align cells by header X-range. */
+    fun extractElementTokensFromVisionText(visionText: Text): List<OcrToken> {
+        val out = mutableListOf<OcrToken>()
+        visionText.textBlocks.forEachIndexed { blockIdx, block ->
+            block.lines.forEach { line ->
+                val elems = line.elements
+                if (elems.isNotEmpty()) {
+                    elems.forEach { el ->
+                        val box = el.boundingBox ?: return@forEach
+                        val txt = el.text.trim()
+                        if (txt.isNotEmpty()) {
+                            out.add(
+                                OcrToken(
+                                    text = txt,
+                                    left = box.left,
+                                    top = box.top,
+                                    right = box.right,
+                                    bottom = box.bottom,
+                                    blockIndex = blockIdx
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    val box = line.boundingBox ?: return@forEach
+                    val txt = line.text.trim()
+                    if (txt.isNotEmpty()) {
+                        out.add(OcrToken(txt, box.left, box.top, box.right, box.bottom, blockIdx))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Estimates median horizontal tilt slope (dy/dx) from wide ML Kit text lines' cornerPoints.
+     * Safely clamped to ±18° (|slope| <= 0.32f) so vertical/noisy lines never corrupt deskewing.
+     */
+    private fun estimateSkewSlope(visionText: Text): Float {
+        val slopes = mutableListOf<Float>()
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val pts = line.cornerPoints ?: continue
+                if (pts.size < 2) continue
+                val dx = (pts[1].x - pts[0].x).toFloat()
+                val dy = (pts[1].y - pts[0].y).toFloat()
+                if (dx >= 60f && kotlin.math.abs(dy / dx) <= 0.32f) {
+                    slopes.add(dy / dx)
+                }
+            }
+        }
+        if (slopes.size < 3) return 0f
+        slopes.sort()
+        val median = slopes[slopes.size / 2]
+        return if (kotlin.math.abs(median) < 0.008f) 0f else median
+    }
+
     /**
      * Reconstructs reading order row-by-row using each OCR line's bounding box.
      * Prevents ML Kit from scrambling multi-column invoice tables column-by-column.
      */
     fun reconstructRowsFromVisionText(visionText: Text): String {
-        val allLines = extractTokensFromVisionText(visionText).sortedBy { it.centerY }
+        val allLines = extractTokensFromVisionText(visionText)
         if (allLines.isEmpty()) return visionText.text
-        return reconstructRowsFromTokens(allLines)
+        return reconstructRowsFromTokens(allLines, estimateSkewSlope(visionText))
     }
 
-    fun reconstructRowsFromTokens(tokens: List<OcrToken>): String {
-        val sorted = tokens.sortedBy { it.centerY }
-        if (sorted.isEmpty()) return ""
+    fun reconstructRowsFromTokens(tokens: List<OcrToken>, skewSlope: Float = 0f): String {
+        if (tokens.isEmpty()) return ""
+        val deskewY: (OcrToken) -> Float = { t -> t.centerY - t.centerX * skewSlope }
+        val sorted = tokens.sortedBy(deskewY)
 
         val heights = sorted.map { it.height }.sorted()
         val medianHeight = heights[heights.size / 2].toFloat().coerceAtLeast(8f)
-        val yTolerance = (medianHeight * 0.62f).coerceAtLeast(6f)
+        val yTolerance = (medianHeight * 0.68f).coerceAtLeast(6f)
 
         val rows = mutableListOf<MutableList<OcrToken>>()
         for (line in sorted) {
+            val ly = deskewY(line)
             val matchingRow = rows.lastOrNull { row ->
-                val rowAvgY = row.map { it.centerY }.average().toFloat()
-                kotlin.math.abs(line.centerY - rowAvgY) <= yTolerance
+                val rowAvgY = row.map(deskewY).average().toFloat()
+                kotlin.math.abs(ly - rowAvgY) <= yTolerance
             }
             if (matchingRow != null) {
                 matchingRow.add(line)
@@ -196,8 +259,18 @@ object ImageOcrHelper {
         recognizer.process(InputImage.fromBitmap(bitmap, 0))
             .addOnSuccessListener { visionText ->
                 val tokens = extractTokensFromVisionText(visionText)
-                val rowText = reconstructRowsFromTokens(tokens).ifBlank { visionText.text }
-                cont.resume(OcrLayoutResult(tokens = tokens, rowText = rowText, rawText = visionText.text))
+                val elements = extractElementTokensFromVisionText(visionText)
+                val slope = estimateSkewSlope(visionText)
+                val rowText = reconstructRowsFromTokens(tokens, slope).ifBlank { visionText.text }
+                cont.resume(
+                    OcrLayoutResult(
+                        tokens = tokens,
+                        rowText = rowText,
+                        rawText = visionText.text,
+                        elementTokens = elements,
+                        skewSlope = slope
+                    )
+                )
             }
             .addOnFailureListener {
                 cont.resume(OcrLayoutResult(emptyList(), "", ""))
@@ -360,15 +433,39 @@ object ImageOcrHelper {
     }
 
     /**
-     * Multi-pass bill-image OCR: tries high-res original, then high-contrast grayscale,
-     * keeping whichever yields richer invoice structure (prices, dates, headers).
+     * Scores OCR output specifically for wholesale GST bills:
+     * strongly rewards actual parsed line items with prices/batches so a sideways (90°/270°)
+     * photo can NEVER beat the upright orientation just by having >60 scrambled chars!
      */
-    suspend fun recognizeTextFromUri(
+    private fun billOcrQualityScore(res: OcrLayoutResult): Int {
+        val parsed = runCatching {
+            BillOcrParser.parseFromLayout(
+                tokens = res.tokens,
+                rowText = res.rowText,
+                elementTokens = res.elementTokens,
+                skewSlope = res.skewSlope
+            )
+        }.getOrNull()
+        val itemCount = parsed?.items?.size ?: 0
+        val pricedCount = parsed?.items?.count { it.mrpPerPack > 0.0 || it.ptrPerPack > 0.0 } ?: 0
+        val expiryCount = parsed?.items?.count { it.expiryLabel.isNotBlank() } ?: 0
+        val supplierHit = if (!parsed?.supplierName.isNullOrBlank()) 40 else 0
+        return (itemCount * 160) + (pricedCount * 120) + (expiryCount * 60) + supplierHit + ocrQualityScore(res)
+    }
+
+    /**
+     * Full layout-preserving multi-pass bill-image OCR:
+     * 1. Tests high-res original (up to 2600px) with tilt/skew angle deskewing
+     * 2. Automatically tries 270° and 90° (and 180° if still sparse) whenever fewer than 3 bill
+     *    items were parsed — fixes sideways portrait photos of landscape GST bills like Marg/Busy/Tally!
+     * 3. Runs high-contrast grayscale pass on the winning upright orientation for faded thermal/carbon bills
+     * Returns full OcrLayoutResult (tokens + elementTokens + skewSlope + rowText) for X-coordinate column parsing!
+     */
+    suspend fun recognizeBillLayoutFromUri(
         context: Context,
         uri: Uri,
-        tempFileToDelete: File? = null,
-        preserveRows: Boolean = true
-    ): Result<String> {
+        tempFileToDelete: File? = null
+    ): Result<OcrLayoutResult> {
         val bitmap = withContext(Dispatchers.IO) { decodeDownscaledBitmap(context, uri, 2600) }
         if (bitmap == null) {
             tempFileToDelete?.delete()
@@ -377,54 +474,96 @@ object ImageOcrHelper {
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         return try {
             var best = runRecognizer(recognizer, bitmap)
-            var bestScore = ocrQualityScore(best)
+            var bestScore = billOcrQualityScore(best)
+            var bestAngle = 0f
 
-            // Always try contrast enhancement for bill photos with sparse decimals or low text
-            val decimalCount = Regex("""\b\d{1,5}[.,]\d{2}\b""").findAll(best.rowText).count()
-            if (decimalCount < 6 || best.rowText.length < 240) {
-                val enhanced = withContext(Dispatchers.IO) { createHighContrastBitmap(bitmap, contrast = 1.48f, brightness = -20f) }
-                if (enhanced != null) {
-                    try {
-                        val cand = runRecognizer(recognizer, enhanced)
-                        val candScore = ocrQualityScore(cand)
-                        if (candScore > bestScore) {
-                            best = cand
-                            bestScore = candScore
-                        }
-                    } finally {
-                        enhanced.recycle()
-                    }
-                }
-            }
+            // Detect sideways/upside-down bill photos using actual parsed item count, NOT raw char count!
+            val initialItems = runCatching {
+                BillOcrParser.parseFromLayout(best.tokens, best.rowText, best.elementTokens, skewSlope = best.skewSlope).items.size
+            }.getOrDefault(0)
+            val verticalRatio = if (best.tokens.isNotEmpty()) {
+                best.tokens.count { it.height > it.width * 1.15f }.toFloat() / best.tokens.size.toFloat()
+            } else 0f
 
-            if (best.rowText.length < 60) {
-                for (angle in floatArrayOf(90f, 270f)) {
+            if (initialItems < 3 || verticalRatio > 0.35f) {
+                // Try 270° (most common Android clockwise-saved landscape bill) and 90° first, then 180° if still weak
+                for (angle in floatArrayOf(270f, 90f, 180f)) {
+                    val currentItems = runCatching {
+                        BillOcrParser.parseFromLayout(best.tokens, best.rowText, best.elementTokens, skewSlope = best.skewSlope).items.size
+                    }.getOrDefault(0)
+                    if (angle == 180f && currentItems >= 3) break
                     val rotated = runCatching {
                         val m = Matrix().apply { postRotate(angle) }
                         Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
                     }.getOrNull() ?: continue
                     try {
                         val cand = runRecognizer(recognizer, rotated)
-                        val candScore = ocrQualityScore(cand)
+                        val candScore = billOcrQualityScore(cand)
                         if (candScore > bestScore) {
                             best = cand
                             bestScore = candScore
+                            bestAngle = angle
                         }
                     } finally {
                         if (rotated !== bitmap) rotated.recycle()
                     }
-                    if (best.rowText.length >= 120) break
                 }
             }
 
-            val out = if (preserveRows) best.rowText else best.rawText
-            Result.success(out)
+            // Contrast enhancement pass on the WINNING upright orientation for faded bills / low item count
+            val bestItems = runCatching {
+                BillOcrParser.parseFromLayout(best.tokens, best.rowText, best.elementTokens, skewSlope = best.skewSlope).items.size
+            }.getOrDefault(0)
+            val decimalCount = Regex("""\b\d{1,5}[.,]\d{2}\b""").findAll(best.rowText).count()
+            if (bestItems < 4 || decimalCount < 10) {
+                val upright = if (bestAngle != 0f) {
+                    runCatching {
+                        val m = Matrix().apply { postRotate(bestAngle) }
+                        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
+                    }.getOrNull() ?: bitmap
+                } else bitmap
+                try {
+                    val enhanced = withContext(Dispatchers.IO) { createHighContrastBitmap(upright, contrast = 1.48f, brightness = -20f) }
+                    if (enhanced != null) {
+                        try {
+                            val cand = runRecognizer(recognizer, enhanced)
+                            val candScore = billOcrQualityScore(cand)
+                            if (candScore > bestScore) {
+                                best = cand
+                                bestScore = candScore
+                            }
+                        } finally {
+                            enhanced.recycle()
+                        }
+                    }
+                } finally {
+                    if (upright !== bitmap) upright.recycle()
+                }
+            }
+
+            if (best.rawText.isBlank() && best.tokens.isEmpty()) {
+                Result.failure(IllegalStateException("No readable text found in bill image."))
+            } else {
+                Result.success(best)
+            }
         } catch (e: Throwable) {
             Result.failure(e)
         } finally {
             recognizer.close()
             bitmap.recycle()
             tempFileToDelete?.delete()
+        }
+    }
+
+    /** Text-only wrapper delegating to recognizeBillLayoutFromUri. */
+    suspend fun recognizeTextFromUri(
+        context: Context,
+        uri: Uri,
+        tempFileToDelete: File? = null,
+        preserveRows: Boolean = true
+    ): Result<String> {
+        return recognizeBillLayoutFromUri(context, uri, tempFileToDelete).map { res ->
+            if (preserveRows) res.rowText else res.rawText
         }
     }
 }

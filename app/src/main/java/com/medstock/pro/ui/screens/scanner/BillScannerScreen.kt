@@ -49,7 +49,10 @@ fun BillScannerScreen(
     onOcrTextReady: (String) -> Unit,
     onBillFileSelected: (Uri, onError: (String) -> Unit) -> Unit,
     onManualEntry: () -> Unit,
-    onLoadSampleBill: () -> Unit
+    onLoadSampleBill: () -> Unit,
+    geminiApiKey: String = "",
+    onOcrLayoutReady: ((com.medstock.pro.domain.util.OcrLayoutResult) -> Unit)? = null,
+    onDraftReady: ((com.medstock.pro.domain.util.ScannedBillDraft) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -71,15 +74,31 @@ fun BillScannerScreen(
 
     fun runOcrOnCapturedFile(file: File) {
         isProcessing = true
-        statusText = "Extracting medicines, cosmetics, batch, expiry & rates..."
+        statusText = if (geminiApiKey.trim().length >= 15) {
+            "Analyzing bill with Free AI + Offline Layout Engine..."
+        } else {
+            "Auto-rotating & extracting table columns..."
+        }
         errorMsg = null
         scope.launch {
-            val result = ImageOcrHelper.recognizeTextFromUri(context, Uri.fromFile(file), file)
-            result.onSuccess { text ->
-                if (text.isBlank()) {
+            val uri = Uri.fromFile(file)
+            val aiDraft = if (geminiApiKey.trim().length >= 15 && onDraftReady != null) {
+                com.medstock.pro.domain.util.GeminiBillAiHelper.parseBillImage(context, uri, geminiApiKey)
+            } else null
+            if (aiDraft != null && aiDraft.items.isNotEmpty() && onDraftReady != null) {
+                file.delete()
+                onDraftReady(aiDraft)
+                isProcessing = false
+                return@launch
+            }
+            val result = ImageOcrHelper.recognizeBillLayoutFromUri(context, uri, file)
+            result.onSuccess { layout ->
+                if (layout.rowText.isBlank() && layout.tokens.isEmpty()) {
                     errorMsg = "No readable text found. Hold steady in good lighting or upload a file."
+                } else if (onOcrLayoutReady != null) {
+                    onOcrLayoutReady(layout)
                 } else {
-                    onOcrTextReady(text)
+                    onOcrTextReady(layout.rowText)
                 }
             }.onFailure { e ->
                 errorMsg = "OCR failed: ${e.message}"

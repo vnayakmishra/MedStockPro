@@ -26,6 +26,19 @@ class SettingsRepository(private val context: Context) {
         val DEMO_LOADED = booleanPreferencesKey("demo_loaded")
         val INITIALIZED = booleanPreferencesKey("initialized_once")
         val PROMISE_ORDERS_JSON = stringPreferencesKey("promise_orders_json")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+    }
+
+    val geminiApiKeyFlow: Flow<String> = context.dataStore.data.map { p ->
+        p[Keys.GEMINI_API_KEY].orEmpty()
+    }
+
+    suspend fun getGeminiApiKey(): String = geminiApiKeyFlow.first()
+
+    suspend fun saveGeminiApiKey(key: String) {
+        context.dataStore.edit { p ->
+            p[Keys.GEMINI_API_KEY] = key.trim()
+        }
     }
 
     val promiseOrdersJsonFlow: Flow<String> = context.dataStore.data.map { p ->

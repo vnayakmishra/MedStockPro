@@ -38,7 +38,9 @@ fun SettingsScreen(
     onExportInventoryCsv: () -> Unit,
     onExportSalesCsv: () -> Unit,
     onLoadDemoData: () -> Unit,
-    onClearAllData: () -> Unit
+    onClearAllData: () -> Unit,
+    geminiApiKey: String = "",
+    onSaveGeminiApiKey: (String) -> Unit = {}
 ) {
     var name by remember(storeProfile) { mutableStateOf(storeProfile.storeName) }
     var address by remember(storeProfile) { mutableStateOf(storeProfile.address) }
@@ -206,6 +208,56 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Manage Learned Corrections (${kbSnapshot.corrections.size})", fontSize = 12.sp)
+                }
+            }
+
+            // Optional Free AI Bill Scanner (BYO Free Google AI Studio Key — zero cost, falls back offline)
+            var apiKeyInput by remember(geminiApiKey) { mutableStateOf(geminiApiKey) }
+            MedCard(containerColor = if (geminiApiKey.length >= 15) MintSurface else CardBg) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Psychology, contentDescription = null, tint = TealPrimary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Free AI Bill Scanner (Optional)", fontWeight = FontWeight.Bold, color = InkDark)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Built-in offline scanner works 100% free without internet. For extra accuracy on creased/faded wholesale bills, optionally paste a FREE Gemini API key from aistudio.google.com (stored only on your phone, ₹0 cost).",
+                    fontSize = 11.sp,
+                    color = InkMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = apiKeyInput,
+                    onValueChange = { apiKeyInput = it.trim() },
+                    label = { Text("Free Gemini API Key (optional)") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onSaveGeminiApiKey(apiKeyInput) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(if (geminiApiKey.length >= 15) "Update Key" else "Enable Free AI", fontSize = 12.sp)
+                    }
+                    if (geminiApiKey.isNotBlank() || apiKeyInput.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                apiKeyInput = ""
+                                onSaveGeminiApiKey("")
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Clear", fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (geminiApiKey.length >= 15) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Status: Active (auto-falls back to offline engine if internet is off)", fontSize = 11.sp, color = TealDark, fontWeight = FontWeight.Medium)
                 }
             }
 

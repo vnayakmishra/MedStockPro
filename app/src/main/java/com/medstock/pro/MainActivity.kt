@@ -62,6 +62,7 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val storeProfile by vm.storeProfile.collectAsStateWithLifecycle()
+    val geminiApiKey by vm.geminiApiKey.collectAsStateWithLifecycle()
     val promiseOrders by vm.promiseOrders.collectAsStateWithLifecycle()
     val inventory by vm.inventory.collectAsStateWithLifecycle()
     val expiringRows by vm.expiringRows.collectAsStateWithLifecycle()
@@ -300,7 +301,9 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
                     onExportInventoryCsv = { vm.exportCsv(context, "INVENTORY") },
                     onExportSalesCsv = { vm.exportCsv(context, "SALES") },
                     onLoadDemoData = { vm.loadDemoData() },
-                    onClearAllData = { vm.clearAllData() }
+                    onClearAllData = { vm.clearAllData() },
+                    geminiApiKey = geminiApiKey,
+                    onSaveGeminiApiKey = { vm.saveGeminiApiKey(it) }
                 )
             }
 
@@ -415,6 +418,19 @@ private fun MedStockRoot(vm: MainViewModel = viewModel()) {
                     },
                     onLoadSampleBill = {
                         vm.loadDemoScannedBill()
+                        navController.navigate(Routes.BILL_REVIEW) {
+                            popUpTo(Routes.BILL_SCANNER) { inclusive = true }
+                        }
+                    },
+                    geminiApiKey = geminiApiKey,
+                    onOcrLayoutReady = { layout ->
+                        vm.processOcrLayout(layout)
+                        navController.navigate(Routes.BILL_REVIEW) {
+                            popUpTo(Routes.BILL_SCANNER) { inclusive = true }
+                        }
+                    },
+                    onDraftReady = { draft ->
+                        vm.setBillDraftAndProceed(draft)
                         navController.navigate(Routes.BILL_REVIEW) {
                             popUpTo(Routes.BILL_SCANNER) { inclusive = true }
                         }

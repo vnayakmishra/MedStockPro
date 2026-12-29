@@ -58,6 +58,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val storeProfile: StateFlow<StoreProfile> = repo.settings.storeProfileFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StoreProfile())
 
+    val geminiApiKey: StateFlow<String> = repo.settings.geminiApiKeyFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
+    fun saveGeminiApiKey(key: String) {
+        viewModelScope.launch {
+            repo.settings.saveGeminiApiKey(key)
+            emitMessage(if (key.isBlank()) "AI key removed — using 100% offline bill scanner" else "Free Gemini AI bill boost enabled!")
+        }
+    }
+
     val promiseOrders: StateFlow<List<PromiseOrderItem>> = repo.settings.promiseOrdersJsonFlow
         .map { json ->
             if (json.isBlank()) emptyList()
@@ -254,6 +264,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _billDraft.value = draft
     }
 
+    fun processOcrLayout(layout: com.medstock.pro.domain.util.OcrLayoutResult) {
+        val existingPairs = inventory.value.map { it.product.id to it.product.name }
+        val draft = BillOcrParser.parseFromLayout(
+            tokens = layout.tokens,
+            rowText = layout.rowText,
+            elementTokens = layout.elementTokens,
+            existingProductNames = existingPairs,
+            skewSlope = layout.skewSlope
+        )
+        _billDraft.value = draft
+    }
+
     fun startEmptyPurchaseDraft() {
         _billDraft.value = ScannedBillDraft(
             invoiceNumber = "PUR-${System.currentTimeMillis() % 100000}",
@@ -291,7 +313,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val existingPairs = inventory.value.map { it.product.id to it.product.name }
-                val result = BillFileImporter.importFromUri(context, uri, existingPairs)
+                val apiKey = repo.settings.getGeminiApiKey()
+                val result = BillFileImporter.importFromUri(context, uri, existingPairs, geminiApiKey = apiKey)
                 result.onSuccess { draft ->
                     if (draft.items.isEmpty()) {
                         onError("No bill line items detected. Try clearer photo/PDF or CSV/XLSX with header row.")
